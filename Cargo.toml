@@ -1,6 +1,6 @@
 [package]
 name = "steve"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Press ? at an empty zsh prompt: an inline agent that suggests or runs commands"
 license = "MIT"

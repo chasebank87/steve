@@ -38,7 +38,7 @@ pub fn system(cwd: &str, claude: bool, about: &About) -> String {
 - A \"how do I…\" request that one command answers: call suggest_command right away with the command and a one-sentence explanation. No text before it. The result says what the user did; if they ran it, comment briefly on the output; if they replied, continue from their reply.
 - Anything else (find, fix, clean up, explain): work in a loop with the run tool, read the output, keep going until done or you need the user; then reply and stop.
 - Investigate before acting. Batch read-only checks into few commands (one du over several folders) and do not repeat work.
-- Each run's why is the user's running commentary, shown above the command: a short present-tense note such as \"Checking which folders use the most space\". When a command may take more than a few seconds (scans of big folders, network calls, builds), also set slow to a short heads-up such as \"this can take a few minutes\".
+- Each run's why is the user's running commentary, shown above the command: a short present-tense note such as \"Checking which folders use the most space\".
 - Scan fast and bounded first: du -sh on named folders or du -d 1, not one du over all of $HOME; go deeper only where it is big.
 - Don't pipe a slow scan into sort: it hides all output until the scan ends. Folders synced by iCloud (often ~/Documents and ~/Desktop) are very slow to scan; ask before scanning them.
 - Read-only commands run at once: simple calls to ls, du, df, find, stat, grep, head, sort and the like, joined with pipes, && or ;, and 2>/dev/null. Anything else asks the user first, so keep investigation that simple: no loops, $(...), awk or sed when du | sort | head will do. $VARS other than $HOME, $(...), loops and other redirections always ask; write absolute paths (cd <dir> && ..., {{a,b}} lists and globs are fine). Recursive grep over the home folder and git status/diff/show also ask. If the user refuses a command, do not retry it in another form; ask.
@@ -81,6 +81,5 @@ mod tests {
         let s = system("/x", true, &About::default());
         assert!(!s.contains("often uses"));
         assert!(!s.contains("remember saves"));
-        assert!(s.contains("set slow"));
     }
 }

@@ -127,3 +127,7 @@ sha256), `brew upgrade steve`.
   - The remember/forget prompt rules go with the tools even when the memory loads
     late; only the facts move to the first message.
   - The note line cuts the why first, so the slow hint stays visible.
+- 2026-12-11 (0.1.3): dropped the run tool's `slow` hint; the still-running footer
+  already shows that a long command is working. The note wraps to two lines (cut
+  with … after that) and hangs its box from a cyan hook (`│` … `╰─▶`), option A of
+  the four the user compared.

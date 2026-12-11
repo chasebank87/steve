@@ -265,6 +265,40 @@ pub struct RunOpts {
     pub cwd: std::path::PathBuf,
     /// Why it runs, in the agent's words: Atuin's --intent.
     pub intent: String,
+    /// A note with a hook sits right above: draw the box under its `╰─▶`.
+    pub hook: bool,
+}
+
+/// Where the box goes: at the usual margin, or 4 columns in, under a note's hook.
+struct Lay {
+    hook: bool,
+    /// The left edge of a streamed output row.
+    lead: String,
+}
+
+impl Lay {
+    fn new(hook: bool) -> Self {
+        let pad = if hook { "      " } else { "  " };
+        Lay {
+            hook,
+            lead: format!("{pad}\x1b[2m│\x1b[0m "),
+        }
+    }
+    fn w(&self, cols: u16) -> usize {
+        let w = box_width(Some(cols));
+        if self.hook { w.saturating_sub(4).max(20) } else { w }
+    }
+    /// The margin before a box row other than the top one.
+    fn pad(&self) -> &'static str {
+        if self.hook { "      " } else { "  " }
+    }
+    /// The margin before the top row.
+    fn top(&self) -> String {
+        if self.hook { block::hook_lead(&BOX) } else { "  ".into() }
+    }
+    fn place(&self, lines: Vec<String>) -> Vec<String> {
+        if self.hook { block::under_hook(lines, &BOX) } else { lines }
+    }
 }
 
 pub enum Outcome {
@@ -298,8 +332,6 @@ enum View {
     },
 }
 
-const LEAD: &str = "  \x1b[2m│\x1b[0m ";
-
 pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> Outcome {
     // A SIGINT left over from an earlier Ctrl-C must not count as this command's first.
     while let Ok(Some(())) = tokio::time::timeout(Duration::ZERO, sig.int.recv()).await {}
@@ -309,6 +341,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
     let boxed = scr.tty && fits_box(Some(cols));
     let append = may_prompt(cmd);
     let mut full = o.whole;
+    let lay = Lay::new(o.hook && boxed);
 
     // Hand the terminal over: no raw mode, no key reader.
     let mut saved: Option<Termios> = None;
@@ -324,10 +357,11 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
         }
         if append {
             scr.direct_section(Section::Tool);
-            let w = box_width(Some(cols));
+            let w = lay.w(cols);
             let right = format!("{}Ctrl-C stops{}", BOX.dim, BOX.reset);
             let mut s = format!(
-                "  {}\n",
+                "{}{}\n",
+                lay.top(),
                 rule(
                     true,
                     &title(cmd, left_room(w, &right), &BOX).s,
@@ -342,12 +376,12 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
                     .into_iter()
                     .chain([divider(w - 4, &BOX)])
                 {
-                    s.push_str(&format!("  {}\n", block::row(&r, w, &BOX)));
+                    s.push_str(&format!("{}{}\n", lay.pad(), block::row(&r, w, &BOX)));
                 }
                 full = false;
             }
             let mut stream = Stream::new(MAX_LINES);
-            s.push_str(&stream.start(LEAD));
+            s.push_str(&stream.start(&lay.lead));
             let _ = io::stdout().write_all(s.as_bytes());
             let _ = io::stdout().flush();
             view = View::Stream {
@@ -420,7 +454,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
                 err: Some(e.to_string()),
                 ..Default::default()
             };
-            finish(scr, &mut view, cmd, &e, true, full, saved.as_ref());
+            finish(scr, &mut view, &lay, cmd, &e, true, full, saved.as_ref());
             return Outcome::Done(format!("[could not start: {}]", e.err.unwrap()));
         }
     };
@@ -440,7 +474,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
     let deadline = (o.timeout > 0).then(|| start + Duration::from_secs(o.timeout));
     let mut timed_out = false;
 
-    draw(&mut view, cmd, start, quiet);
+    draw(&mut view, &lay, cmd, start, quiet);
     loop {
         let mut chunk: Option<String> = None;
         tokio::select! {
@@ -468,7 +502,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
             _ = sig.hup.recv() => { quit = true; kill_tree(pid, Signal::SIGHUP); grace.get_or_insert((Instant::now(), Duration::from_secs(2))); }
             _ = sig.winch.recv() => {
                 if let View::Box { fixed, .. } = &mut view { fixed.clear(); }
-                draw(&mut view, cmd, start, quiet);
+                draw(&mut view, &lay, cmd, start, quiet);
             }
             _ = tick.tick() => {
                 if let Some(d) = deadline && !timed_out && Instant::now() >= d {
@@ -500,16 +534,16 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
                         *sampler = None;
                     }
                 }
-                draw(&mut view, cmd, start, quiet);
+                draw(&mut view, &lay, cmd, start, quiet);
             }
         }
         if let Some(raw) = chunk {
             cap.add(&clean(&cr_to_nl(&raw)));
-            data(&mut view, &raw, cols);
+            data(&mut view, &lay, &raw, cols);
             if let View::Box { last, .. } = &view
                 && last.elapsed() >= Duration::from_millis(66)
             {
-                draw(&mut view, cmd, start, quiet);
+                draw(&mut view, &lay, cmd, start, quiet);
             }
         }
         if eo && ee && status.is_some() {
@@ -553,7 +587,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
         lines: 0,
         left,
     };
-    finish(scr, &mut view, cmd, &e, cap.saw_all(), full, saved.as_ref());
+    finish(scr, &mut view, &lay, cmd, &e, cap.saw_all(), full, saved.as_ref());
     let status = match &sg {
         Some(s) => format!(
             "stopped by {s}{}",
@@ -598,7 +632,7 @@ fn out_plain(s: &str) {
     let _ = o.flush();
 }
 
-fn data(view: &mut View, raw: &str, cols: u16) {
+fn data(view: &mut View, lay: &Lay, raw: &str, cols: u16) {
     match view {
         View::Box { out, fed, .. } => {
             out.feed(raw);
@@ -612,8 +646,8 @@ fn data(view: &mut View, raw: &str, cols: u16) {
         } => {
             out_count.feed(raw);
             *fed = Instant::now();
-            let w = box_width(Some(cols));
-            let s = stream.feed(raw, w - 4, LEAD);
+            let w = lay.w(cols);
+            let s = stream.feed(raw, w - 4, &lay.lead);
             let _ = io::stdout().write_all(s.as_bytes());
             let _ = io::stdout().flush();
         }
@@ -644,7 +678,7 @@ fn data(view: &mut View, raw: &str, cols: u16) {
     }
 }
 
-fn draw(view: &mut View, cmd: &str, start: Instant, quiet: Duration) {
+fn draw(view: &mut View, lay: &Lay, cmd: &str, start: Instant, quiet: Duration) {
     if let View::Box {
         out,
         fixed,
@@ -659,7 +693,7 @@ fn draw(view: &mut View, cmd: &str, start: Instant, quiet: Duration) {
             return;
         }
         let r = (rows.saturating_sub(5) as usize).clamp(1, 10);
-        let w = box_width(Some(cols));
+        let w = lay.w(cols);
         let secs = start.elapsed().as_secs_f64();
         let lines = if fed.elapsed() >= quiet {
             let reading = sampler.as_ref().and_then(|s| s.latest()).unwrap_or_default();
@@ -676,13 +710,15 @@ fn draw(view: &mut View, cmd: &str, start: Instant, quiet: Duration) {
         };
         *n += 1;
         *last = Instant::now();
-        fixed.draw(&lines);
+        fixed.draw(&lay.place(lines));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     scr: &mut Screen,
     view: &mut View,
+    lay: &Lay,
     cmd: &str,
     e: &Exit,
     saw_all: bool,
@@ -692,7 +728,7 @@ fn finish(
     if let Some(s) = saved {
         let _ = termios::tcsetattr(io::stdin().as_fd(), SetArg::TCSANOW, s);
     }
-    let w = box_width(Some(size().0));
+    let w = lay.w(size().0);
     match view {
         View::Box { out, fixed, .. } => {
             out.end();
@@ -700,7 +736,7 @@ fn finish(
             scr.reacquire();
             let lines = final_box(out, cmd, w, &BOX, e, saw_all, full);
             // The live box already opened this section (direct_section).
-            scr.push_more(lines);
+            scr.push_more(lay.place(lines));
         }
         View::Stream {
             stream,
@@ -712,7 +748,8 @@ fn finish(
             let mut s = stream.end();
             if stream.hidden > 0 {
                 s.push_str(&format!(
-                    "{LEAD}{}\n",
+                    "{}{}\n",
+                    lay.lead,
                     gap_row(stream.hidden, saw_all, &BOX)
                 ));
             }
@@ -722,7 +759,8 @@ fn finish(
                 stream.lines + stream.hidden
             };
             s.push_str(&format!(
-                "  {}\n",
+                "{}{}\n",
+                lay.pad(),
                 rule(
                     false,
                     &exit_text(&Exit { lines, ..e.clone() }, &BOX),

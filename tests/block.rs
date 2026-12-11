@@ -731,99 +731,110 @@ fn may_prompt_no() {
     }
 }
 
-// ---------- the note line above a run box ----------
+// ---------- the note above a run box ----------
 
-#[test]
-fn note_line_plain() {
-    let l = note_line(
-        "Checking free space and sizing your biggest folders",
-        77,
-        &P,
-    )
-    .unwrap();
-    assert_eq!(l, "  ◆ Checking free space and sizing your biggest folders");
+fn one(why: &str, w: usize, st: &Style) -> String {
+    let v = note_lines(why, w, st, false);
+    assert_eq!(v.len(), 1, "{v:?}");
+    v[0].clone()
 }
 
 #[test]
-fn note_line_styled_all_cyan() {
-    let l = note_line("Checking free space", 77, &A).unwrap();
+fn note_plain() {
+    assert_eq!(
+        one("Checking free space and sizing your biggest folders", 77, &P),
+        "  ◆ Checking free space and sizing your biggest folders"
+    );
+}
+
+#[test]
+fn note_styled_all_cyan() {
+    let l = one("Checking free space", 77, &A);
     assert_eq!(l, "  \x1b[36m◆ Checking free space\x1b[0m");
     assert_eq!(strip(&l), "  ◆ Checking free space");
 }
 
 #[test]
-fn note_line_empty_is_none() {
+fn note_empty_is_nothing() {
     for w in ["", "   ", "\n\t ", "\x1b[31m\x1b[0m", "\u{200b}"] {
-        assert!(note_line(w, 77, &A).is_none(), "{w:?}");
+        assert!(note_lines(w, 77, &A, true).is_empty(), "{w:?}");
     }
 }
 
 #[test]
-fn note_line_cut_to_box_width() {
-    let why = "Checking which folders in your home directory use the most space right now";
+fn note_wraps_to_two_lines_then_cuts() {
+    let why = "Checking which folders in your home directory use the most space right now, starting with Library and then Developer and Caches";
     for w in [24usize, 30, 40, 60] {
         for st in [P, A] {
-            let l = note_line(why, w, &st).unwrap();
+            let v = note_lines(why, w, &st, false);
+            assert_eq!(v.len(), 2, "w={w} {v:?}");
+            for l in &v {
+                assert!(width(l) <= w + 2, "w={w} {l:?}");
+            }
+        }
+        let v = note_lines(why, w, &P, false);
+        assert!(v[1].ends_with('…'), "{v:?}");
+        assert!(v[1].starts_with("    "), "the second line sits under the text: {v:?}");
+    }
+    // Two lines' worth fits without a cut.
+    let v = note_lines("Checking which folders use the most space right now", 40, &P, false);
+    assert_eq!(v.len(), 2);
+    assert!(!v[1].ends_with('…'), "{v:?}");
+    let short = note_lines("Listing caches", 24, &P, false);
+    assert_eq!(short, vec!["  ◆ Listing caches".to_string()]);
+}
+
+#[test]
+fn note_hook_rows() {
+    let v = note_lines("Listing caches", 77, &P, true);
+    assert_eq!(v, vec!["  ◆ Listing caches".to_string(), "  │".to_string()]);
+    let v = note_lines("Checking which folders use the most space right now", 40, &P, true);
+    assert_eq!(v.len(), 3);
+    assert!(v[1].starts_with("  │ "), "{v:?}");
+    assert_eq!(v[2], "  │");
+    let v = note_lines("Checking free space", 77, &A, true);
+    assert_eq!(v[1], "  \x1b[36m│\x1b[0m");
+}
+
+#[test]
+fn under_hook_moves_the_box() {
+    let lines = vec!["  ╭─ $ ls ──╮".to_string(), "  │ a      │".to_string(), "  ╰─ ✓ ───╯".to_string()];
+    let v = under_hook(lines, &P);
+    assert_eq!(v[0], "  ╰─▶ ╭─ $ ls ──╮");
+    assert_eq!(v[1], "      │ a      │");
+    assert_eq!(v[2], "      ╰─ ✓ ───╯");
+}
+
+#[test]
+fn note_wide_chars() {
+    let why = "日本語のフォルダを確認しています、とても長い説明です。さらに長い説明を続けます、もっと長く";
+    for w in [24usize, 25, 31] {
+        for l in note_lines(why, w, &A, true) {
             assert!(width(&l) <= w + 2, "w={w} {l:?}");
         }
-        let l = note_line(why, w, &P).unwrap();
-        assert!(l.ends_with('…'), "{l:?}");
-        assert_eq!(width(&l), w + 2, "a cut note fills the box width: {l:?}");
     }
-    let short = note_line("Listing caches", 24, &P).unwrap();
-    assert!(!short.ends_with('…'));
+    assert_eq!(one("Sizing 🎉 folders", 77, &P), "  ◆ Sizing 🎉 folders");
 }
 
 #[test]
-fn note_line_wide_chars() {
-    let why = "日本語のフォルダを確認しています、とても長い説明";
-    for w in [24usize, 25, 31] {
-        let l = note_line(why, w, &A).unwrap();
-        assert!(width(&l) <= w + 2, "w={w} {l:?}");
-        assert!(strip(&l).ends_with('…'));
-    }
-    let l = note_line("Sizing 🎉 folders", 77, &P).unwrap();
-    assert_eq!(l, "  ◆ Sizing 🎉 folders");
-}
-
-#[test]
-fn note_line_sanitized_one_line() {
-    let l = note_line(
-        "Checking\x1b[2J\x1b]0;pwn\x07 the\ndisk\r\n  now\x07\u{202e}.",
-        77,
-        &P,
-    )
-    .unwrap();
+fn note_sanitized() {
+    let l = one("Checking\x1b[2J\x1b]0;pwn\x07 the\ndisk\r\n  now\x07\u{202e}.", 77, &P);
     assert_eq!(l, "  ◆ Checking the disk now");
     assert!(!l.contains('\x1b'));
     // An ellipsis stays; one trailing period goes.
-    assert_eq!(note_line("Waiting...", 77, &P).unwrap(), "  ◆ Waiting...");
-    assert_eq!(
-        note_line("Listing caches.", 77, &P).unwrap(),
-        "  ◆ Listing caches"
-    );
+    assert_eq!(one("Waiting...", 77, &P), "  ◆ Waiting...");
+    assert_eq!(one("Listing caches.", 77, &P), "  ◆ Listing caches");
 }
 
 #[test]
-fn note_line_exact_fit_not_cut() {
-    // 4 columns of lead and marker, then the text: exactly 2 + w columns, no …
+fn note_exact_fit_not_wrapped() {
+    // 4 columns of lead and marker, then the text: exactly 2 + w columns on one line.
     let why = "x".repeat(40);
-    let l = note_line(&why, 42, &P).unwrap();
-    assert_eq!(width(&l), 44);
-    assert!(!l.ends_with('…'));
-    let l = note_line(&why, 41, &P).unwrap();
-    assert_eq!(width(&l), 43);
-    assert!(l.ends_with('…'));
-}
-
-#[test]
-fn note_text_adds_the_slow_hint() {
-    assert_eq!(note_text("Sizing Documents", "this can take a few minutes"), "Sizing Documents · this can take a few minutes");
-    assert_eq!(note_text("Sizing Documents.", "slow\nnetwork"), "Sizing Documents · slow network");
-    assert_eq!(note_text("Sizing Documents", "  "), "Sizing Documents");
-    assert_eq!(note_text("", "this can take a while"), "this can take a while");
-    let l = note_line(&note_text("Sizing Documents", "this can take a few minutes"), 77, &A).unwrap();
-    assert_eq!(l, "  \x1b[36m◆ Sizing Documents · this can take a few minutes\x1b[0m", "the whole note is cyan");
+    let v = note_lines(&why, 42, &P, false);
+    assert_eq!(v.len(), 1);
+    assert_eq!(width(&v[0]), 44);
+    let v = note_lines(&why, 41, &P, false);
+    assert_eq!(v.len(), 2, "one column short: it wraps");
 }
 
 #[test]
@@ -859,19 +870,3 @@ fn quiet_footer() {
     assert!(!strip(&b.join("\n")).contains("Ctrl-C stops"));
 }
 
-#[test]
-fn note_line_keeps_the_slow_hint() {
-    let s = steve::text::block::note_text(
-        "Checking which folders under Library use the most space",
-        "this can take a few minutes",
-    );
-    for w in [48usize, 50, 77] {
-        let l = note_line(&s, w, &P).unwrap();
-        assert!(width(&l) <= w + 2, "w={w} {l:?}");
-        assert!(l.ends_with(" · this can take a few minutes"), "w={w} {l:?}");
-        assert!(l.contains('…'), "the why is cut first: {l:?}");
-    }
-    // Too narrow for both: the whole line is cut as before.
-    let l = note_line(&s, 30, &P).unwrap();
-    assert!(width(&l) <= 32 && l.ends_with('…'), "{l:?}");
-}

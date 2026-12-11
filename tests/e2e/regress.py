@@ -366,7 +366,11 @@ def r14_note_line():
     L = [l.rstrip() for l in t.text().split("\n")]
 
     def above(box):
+        # The box hangs from the note's hook: note, "│" spacer, then "╰─▶ ╭─ …".
         j = next(k for k, l in enumerate(L) if box in l)
+        if "╰─▶" in L[j]:
+            assert L[j - 1].strip() == "│", f"hook spacer above the box: {L[j - 1]!r}"
+            return j - 1, L[j - 2]
         return j, L[j - 1]
 
     j1, n1 = above("╭─ $ ls ")
@@ -374,6 +378,7 @@ def r14_note_line():
     j2, n2 = above("╭─ $ touch NOTEMARK")
     assert n2.strip() == "◆ Creating the marker file", f"note above the approved box: {n2!r}"
     assert L[j2 - 2] == "", "one blank row before a note"
+    assert "╰─▶ ╭─ $ ls -a" not in "\n".join(L), "no hook without a note"
     j3, n3 = above("╭─ $ ls -a")
     assert "◆" not in n3, f"no note for an empty why: {n3!r}"
     text = "\n".join(L)
@@ -407,8 +412,7 @@ def r15_stall_footer():
     sample."""
     base, sub = _stall_dirs()
     env, log, work = fake("stall", [[
-        {"tool": "run", "args": {"command": f"cd {S.q(sub)} && sleep 36", "why": "Sizing the synced folder",
-                                 "slow": "this can take a few minutes"}},
+        {"tool": "run", "args": {"command": f"cd {S.q(sub)} && sleep 36", "why": "Sizing the synced folder"}},
         {"tool": "run", "args": {"command": f"sleep 36 < {S.q(base)}/data/input.bin", "why": "Reading the input"}},
         {"text": "done."},
     ]])
@@ -417,14 +421,15 @@ def r15_stall_footer():
     S.ask(t, "go")
     t.wait_for(r"run it\?", 10)
     t.pump(0.4)
-    t.dump("approval: why and the slow hint")
-    assert "Sizing the synced folder · this can take a few minutes" in "\n".join(t.lines())
+    t.dump("approval: the why")
+    assert "Sizing the synced folder" in "\n".join(t.lines())
     t.send("a")  # yes to all: the second command runs without asking
     t.wait_for(r"\$ cd ", 5)
     t.pump(2)
     t.dump("running, before the stall threshold")
     L = "\n".join(t.lines())
-    assert "◆ Sizing the synced folder · this can take a few minutes" in L, "the slow hint is on the note line"
+    assert "◆ Sizing the synced folder" in L, "the note is above the box"
+    assert "╰─▶ ╭─ $ cd " in L, "the box hangs from the note's hook"
     assert "Ctrl-C stops" in L and "still running" not in L
     t.wait_for(r"still running · reading .*icl/sub", 40)
     t.wait_for(r"iCloud folder, slow", 5)

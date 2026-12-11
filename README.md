@@ -90,8 +90,19 @@ When a command prints nothing for 30 seconds, the footer of its box changes from
 command has open at that moment. steve checks with `lsof` every 3 seconds, and only
 after those 30 seconds. If no folder or file is open, the footer says "still running ·
 no new output for 2m". A folder that iCloud syncs (Desktop, Documents, iCloud Drive)
-adds "iCloud folder, slow" in yellow. The agent can also mark a command as slow ahead of
-time; its note then reads "◆ Sizing Documents · this can take a few minutes".
+adds "iCloud folder, slow" in yellow.
+
+Each box has a cyan note above it in the agent's words, up to two lines, with a hook
+that runs into the box so you can see which command it explains:
+
+```
+  ◆ Checking which folders in your home use the most space
+  │ right now, starting with Library
+  │
+  ╰─▶ ╭─ $ du -sh ~/Library/* ──────────────── ⠹ 4.2s ─╮
+      │ 152G   ~/Library/Developer                     │
+      ╰─ ✓ exit 0 · 12 lines · 41.2s ──────────────────╯
+```
 
 What runs without asking: `ls`, `du`, `df`, `find`, `stat`, `grep`, `head`, `sort` and
 similar commands, joined with pipes, `&&` or `;`, with `2>/dev/null`. File reads that

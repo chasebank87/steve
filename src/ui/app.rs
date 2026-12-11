@@ -9,7 +9,7 @@ use crate::run::{self, Outcome, RunOpts, Signals};
 use crate::state::{self, Saved};
 use crate::text::block::{
     ASK, BOX, BoxSpec, CARD, SPIN, approval_box, box_width, boxed, card_width, command_rows,
-    fits_box, left_room, note_line, note_text, plural, title, wrap,
+    fits_box, left_room, note_lines, plural, title, wrap,
 };
 use crate::text::message::{ANSI_MSG, Message, PLAIN_MSG, msg_width};
 use crate::tools::{ToolCall, ToolReply, ToolRx, ToolTx};
@@ -1075,7 +1075,7 @@ impl App {
         };
         match name {
             "run" => {
-                self.tool_run(s("command").trim().to_string(), s("why"), s("slow"))
+                self.tool_run(s("command").trim().to_string(), s("why"))
                     .await
             }
             "remember" => self.tool_remember(&s("fact"), &s("kind")).await,
@@ -1256,23 +1256,22 @@ impl App {
         }
     }
 
-    /// Run a command in a block, with the agent's note (`why`, and `slow` when the
-    /// agent expects it to take a while) on the line above it.
+    /// Run a command in a block, with the agent's note (`why`) on the line above it.
     async fn exec(
         &mut self,
         cmd: &str,
         why: &str,
-        slow: &str,
         read_only: bool,
         whole: bool,
     ) -> (String, bool) {
-        self.note_above(&note_text(why, slow));
+        let hook = self.note_above(why);
         let o = RunOpts {
             read_only,
             whole,
             timeout: self.cfg.timeout,
             cwd: self.cwd.clone(),
             intent: why.to_string(),
+            hook,
         };
         match run::run(&mut self.scr, &mut self.sig, cmd, o).await {
             Outcome::Done(s) => (s, false),
@@ -1282,34 +1281,39 @@ impl App {
 
     /// The note line that goes right above a run block (one section with it). Without
     /// a terminal it is a plain line, never cut.
-    fn note_above(&mut self, why: &str) {
+    /// The note above a run block, in its own section that the block joins. With a
+    /// terminal wide enough for a box, the note ends in a `│` that the box's `╰─▶`
+    /// picks up; true when it does. Without a terminal it is plain and never cut.
+    fn note_above(&mut self, why: &str) -> bool {
+        let cols = size().0;
+        let hook = self.scr.tty && fits_box(Some(cols));
         let w = if !self.scr.tty {
             usize::MAX / 4
+        } else if hook {
+            box_width(Some(cols))
         } else {
-            let cols = size().0;
-            if fits_box(Some(cols)) {
-                box_width(Some(cols))
-            } else {
-                (cols as usize).saturating_sub(3).max(8)
-            }
+            (cols as usize).saturating_sub(3).max(8)
         };
-        if let Some(l) = note_line(why, w, &BOX) {
-            self.scr.push(Section::Note, vec![l]);
+        let lines = note_lines(why, w, &BOX, hook);
+        if lines.is_empty() {
+            return false;
         }
+        self.scr.push(Section::Note, lines);
+        hook
     }
 
-    async fn tool_run(&mut self, cmd: String, why: String, slow: String) -> (ToolReply, Flow) {
+    async fn tool_run(&mut self, cmd: String, why: String) -> (ToolReply, Flow) {
         if cmd.is_empty() {
             return (ToolReply::err("Empty command."), Flow::Go);
         }
         let v = classify(&cmd);
         if v.ok() || self.auto {
-            let (out, quit) = self.exec(&cmd, &why, &slow, v.ok(), !v.ok()).await;
+            let (out, quit) = self.exec(&cmd, &why, v.ok(), !v.ok()).await;
             return (ToolReply::ok(out), if quit { Flow::Quit } else { Flow::Go });
         }
         let reason = ask_reason(&v);
         if !self.scr.tty {
-            self.note_above(&note_text(&why, &slow));
+            self.note_above(&why);
             self.scr.push(
                 Section::Tool,
                 vec![
@@ -1324,8 +1328,8 @@ impl App {
                 Flow::Go,
             );
         }
-        let d = self.approve(&cmd, &note_text(&why, &slow), &reason).await;
-        self.decided(&cmd, &why, &slow, d, "").await
+        let d = self.approve(&cmd, &why, &reason).await;
+        self.decided(&cmd, &why, d, "").await
     }
 
     /// Carry out what the user decided in the approval box. `lead` starts the reply
@@ -1335,7 +1339,6 @@ impl App {
         &mut self,
         cmd: &str,
         why: &str,
-        slow: &str,
         d: Decision,
         lead: &str,
     ) -> (ToolReply, Flow) {
@@ -1364,7 +1367,7 @@ impl App {
                 } else {
                     String::new()
                 };
-                let (out, quit) = self.exec(&c, why, slow, false, true).await;
+                let (out, quit) = self.exec(&c, why, false, true).await;
                 (
                     ToolReply::ok(format!("{lead}{prefix}{out}")),
                     if quit { Flow::Quit } else { Flow::Go },
@@ -1672,14 +1675,14 @@ impl App {
                             let card = record(self, "run");
                             self.scr.push(Section::Tool, card);
                             // The card above already explains it: no note line.
-                            let (out, quit) = self.exec(&cmd, "", "", ro, false).await;
+                            let (out, quit) = self.exec(&cmd, "", ro, false).await;
                             return (
                                 ToolReply::ok(format!("{lead}{out}")),
                                 if quit { Flow::Quit } else { Flow::Go },
                             );
                         }
                         let d = self.approve(&cmd, &expl, &reason).await;
-                        return self.decided(&cmd, &expl, "", d, lead).await;
+                        return self.decided(&cmd, &expl, d, lead).await;
                     }
                     Act::Submit(t) => {
                         let card = record(self, "not run");

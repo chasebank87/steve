@@ -83,8 +83,7 @@ pub fn tool_list() -> Value {
             "description": "Run one zsh command line on the user's Mac, in the current directory, and get its output (stdout and stderr together, then the exit status; long output is cut in the middle). Read-only commands run at once. Anything else is shown to the user, who can run it, edit it or refuse with a reason. Commands run non-interactively: no pagers, editors or full-screen programs. Each call is a fresh shell, so cd does not carry over.",
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command line. Combine steps with pipes or &&."},
-                "why": {"type": "string", "description": "Shown to the user on one line above the command: what you are doing, present tense, 4-10 words, no trailing period (e.g. Checking which folders use the most space)."},
-                "slow": {"type": "string", "description": "Only when you expect the command to take more than a few seconds (scans of big folders, network calls, builds): a short heads-up shown after the why, e.g. this can take a few minutes."}
+                "why": {"type": "string", "description": "Shown to the user on one line above the command: what you are doing, present tense, 4-10 words, no trailing period (e.g. Checking which folders use the most space)."}
             }, "required": ["command", "why"], "additionalProperties": false}
         },
         {

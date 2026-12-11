@@ -1247,34 +1247,16 @@ pub fn final_box(
     })
 }
 
-/// The note above a run box: the agent's why, then its heads-up that the command is
-/// slow ("Sizing Documents · this can take a few minutes").
-pub fn note_text(why: &str, slow: &str) -> String {
-    let fold = |s: &str| {
-        let s = crate::text::message::sanitize(s);
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
-    let (why, slow) = (fold(why), fold(slow));
-    let why = match why.strip_suffix('.') {
-        Some(t) if !t.ends_with('.') && !slow.is_empty() => t.trim_end().to_string(),
-        _ => why,
-    };
-    match (why.is_empty(), slow.is_empty()) {
-        (_, true) => why,
-        (true, false) => slow,
-        (false, false) => format!("{why} · {slow}"),
-    }
-}
-
 /// The marker of the note line above a run box.
 pub const NOTE_MARK: &str = "◆";
 
-/// The one-line note above a run box: what the command is for, in the agent's words.
+/// The note above a run box: what the command is for, in the agent's words, in cyan.
 /// Escapes and controls are dropped, whitespace (newlines too) is folded into single
-/// spaces, a lone trailing period goes, and the text is cut with … so the line is at
-/// most 2 + `w` columns (the width of the box under it). `None` when there is nothing
-/// to say, so no stray marker shows.
-pub fn note_line(why: &str, w: usize, st: &Style) -> Option<String> {
+/// spaces and a lone trailing period goes. The text wraps to at most two lines (cut
+/// with … after that); no line is wider than 2 + `w` (the box under it). With `hook`,
+/// the second line and a last spacer row carry a `│` that the box's `╰─▶` continues,
+/// so the note visibly belongs to its box. Empty when there is nothing to say.
+pub fn note_lines(why: &str, w: usize, st: &Style, hook: bool) -> Vec<String> {
     let s = crate::text::message::sanitize(why);
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let s = match s.strip_suffix('.') {
@@ -1282,22 +1264,51 @@ pub fn note_line(why: &str, w: usize, st: &Style) -> Option<String> {
         _ => s,
     };
     if s.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let room = w as i64 - 2;
-    // "why · slow" (note_text): when both do not fit, the why is cut first, so the
-    // heads-up stays readable while the command runs.
-    if UnicodeWidthStr::width(s.as_str()) as i64 > room
-        && let Some((why, slow)) = s.rsplit_once(" · ")
-    {
-        let left = room - UnicodeWidthStr::width(slow) as i64 - 3;
-        if left >= 8 {
-            let t = trunc(why, left);
-            return Some(format!("  {}{NOTE_MARK} {} · {slow}{}", st.cyan, t.s, st.reset));
-        }
+    let room = w.saturating_sub(2).max(4);
+    let mut rows = wrap(&s, room, true);
+    if rows.len() > 2 {
+        let rest = rows[1..].join(" ");
+        rows.truncate(1);
+        rows.push(trunc(&rest, room as i64).s);
     }
-    let t = trunc(&s, room);
-    Some(format!("  {}{NOTE_MARK} {}{}", st.cyan, t.s, st.reset))
+    let (c, r) = (st.cyan, st.reset);
+    let mut out: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match (i, hook) {
+            (0, _) => format!("  {c}{NOTE_MARK} {t}{r}"),
+            (_, true) => format!("  {c}│ {t}{r}"),
+            (_, false) => format!("  {c}  {t}{r}"),
+        })
+        .collect();
+    if hook {
+        out.push(format!("  {c}│{r}"));
+    }
+    out
+}
+
+/// The hook from a note into its box: the first box row's margin.
+pub fn hook_lead(st: &Style) -> String {
+    format!("  {}╰─▶{} ", st.cyan, st.reset)
+}
+
+/// Box rows built with the usual two-column margin, moved under a note's hook: the
+/// top row starts with `╰─▶`, the others are indented to match.
+pub fn under_hook(lines: Vec<String>, st: &Style) -> Vec<String> {
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let rest = l.strip_prefix("  ").unwrap_or(&l);
+            if i == 0 {
+                format!("{}{rest}", hook_lead(st))
+            } else {
+                format!("      {rest}")
+            }
+        })
+        .collect()
 }
 
 /// The approval box: the command in the header, the full command inside when the header
