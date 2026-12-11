@@ -730,3 +730,88 @@ fn may_prompt_no() {
         assert!(!may_prompt(c), "not: {c}");
     }
 }
+
+// ---------- the note line above a run box ----------
+
+#[test]
+fn note_line_plain() {
+    let l = note_line(
+        "Checking free space and sizing your biggest folders",
+        77,
+        &P,
+    )
+    .unwrap();
+    assert_eq!(l, "  ◆ Checking free space and sizing your biggest folders");
+}
+
+#[test]
+fn note_line_styled_all_cyan() {
+    let l = note_line("Checking free space", 77, &A).unwrap();
+    assert_eq!(l, "  \x1b[36m◆ Checking free space\x1b[0m");
+    assert_eq!(strip(&l), "  ◆ Checking free space");
+}
+
+#[test]
+fn note_line_empty_is_none() {
+    for w in ["", "   ", "\n\t ", "\x1b[31m\x1b[0m", "\u{200b}"] {
+        assert!(note_line(w, 77, &A).is_none(), "{w:?}");
+    }
+}
+
+#[test]
+fn note_line_cut_to_box_width() {
+    let why = "Checking which folders in your home directory use the most space right now";
+    for w in [24usize, 30, 40, 60] {
+        for st in [P, A] {
+            let l = note_line(why, w, &st).unwrap();
+            assert!(width(&l) <= w + 2, "w={w} {l:?}");
+        }
+        let l = note_line(why, w, &P).unwrap();
+        assert!(l.ends_with('…'), "{l:?}");
+        assert_eq!(width(&l), w + 2, "a cut note fills the box width: {l:?}");
+    }
+    let short = note_line("Listing caches", 24, &P).unwrap();
+    assert!(!short.ends_with('…'));
+}
+
+#[test]
+fn note_line_wide_chars() {
+    let why = "日本語のフォルダを確認しています、とても長い説明";
+    for w in [24usize, 25, 31] {
+        let l = note_line(why, w, &A).unwrap();
+        assert!(width(&l) <= w + 2, "w={w} {l:?}");
+        assert!(strip(&l).ends_with('…'));
+    }
+    let l = note_line("Sizing 🎉 folders", 77, &P).unwrap();
+    assert_eq!(l, "  ◆ Sizing 🎉 folders");
+}
+
+#[test]
+fn note_line_sanitized_one_line() {
+    let l = note_line(
+        "Checking\x1b[2J\x1b]0;pwn\x07 the\ndisk\r\n  now\x07\u{202e}.",
+        77,
+        &P,
+    )
+    .unwrap();
+    assert_eq!(l, "  ◆ Checking the disk now");
+    assert!(!l.contains('\x1b'));
+    // An ellipsis stays; one trailing period goes.
+    assert_eq!(note_line("Waiting...", 77, &P).unwrap(), "  ◆ Waiting...");
+    assert_eq!(
+        note_line("Listing caches.", 77, &P).unwrap(),
+        "  ◆ Listing caches"
+    );
+}
+
+#[test]
+fn note_line_exact_fit_not_cut() {
+    // 4 columns of lead and marker, then the text: exactly 2 + w columns, no …
+    let why = "x".repeat(40);
+    let l = note_line(&why, 42, &P).unwrap();
+    assert_eq!(width(&l), 44);
+    assert!(!l.ends_with('…'));
+    let l = note_line(&why, 41, &P).unwrap();
+    assert_eq!(width(&l), 43);
+    assert!(l.ends_with('…'));
+}

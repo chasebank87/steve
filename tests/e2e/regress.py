@@ -336,10 +336,53 @@ def r13_cursor_long_call():
     r12_pi_long_call("cursor")
 
 
+def r14_note_line():
+    """The run's why shows once, as a note right above its box: auto-run, approved, empty."""
+    env, log, work = fake("note", [[
+        {"text": "Looking."},
+        {"tool": "run", "args": {"command": "ls", "why": "Listing the files here"}},
+        {"tool": "run", "args": {"command": "touch NOTEMARK", "why": "Creating the marker file"}},
+        {"tool": "run", "args": {"command": "ls -a", "why": "  "}},
+        {"text": "ok."},
+    ]])
+    if os.path.exists(os.path.join(TMP, "NOTEMARK")):
+        os.remove(os.path.join(TMP, "NOTEMARK"))
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"run it\?", 10)
+    t.pump(0.4)
+    t.dump("approval box: the why is inside it")
+    assert "Creating the marker file" in "\n".join(t.lines())
+    t.send("y")
+    S.turn_done(t, 15)
+    t.pump(0.3)
+    t.dump("after approving")
+    L = [l.rstrip() for l in t.text().split("\n")]
+
+    def above(box):
+        j = next(k for k, l in enumerate(L) if box in l)
+        return j, L[j - 1]
+
+    j1, n1 = above("╭─ $ ls ")
+    assert n1.strip() == "◆ Listing the files here", f"note above the auto-run box: {n1!r}"
+    j2, n2 = above("╭─ $ touch NOTEMARK")
+    assert n2.strip() == "◆ Creating the marker file", f"note above the approved box: {n2!r}"
+    assert L[j2 - 2] == "", "one blank row before a note"
+    j3, n3 = above("╭─ $ ls -a")
+    assert "◆" not in n3, f"no note for an empty why: {n3!r}"
+    text = "\n".join(L)
+    assert text.count("Listing the files here") == 1, "auto-run note shows once"
+    assert text.count("Creating the marker file") == 1, "approved note shows once (approval box erased)"
+    assert os.path.exists(os.path.join(TMP, "NOTEMARK")), "the approved command ran"
+    t.key("esc", after=0.4)
+    t.close()
+
+
 SCENARIOS = {f.__name__: f for f in [r1_typeahead, r2_tall_approval, r3_ctrl_c_only_command, r4_text_then_tool,
                                       r5_bad_resume, r6_suggest_rm_mid_task, r7_multi_select_empty, r8_narrow,
                                       r9_pipe, r10_blank_rows, r11_cursor_orphans, r12_pi_long_call,
-                                      r13_cursor_long_call]}
+                                      r13_cursor_long_call, r14_note_line]}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(SCENARIOS)

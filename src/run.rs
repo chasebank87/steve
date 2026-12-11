@@ -649,7 +649,8 @@ fn finish(
             fixed.clear();
             scr.reacquire();
             let lines = final_box(out, cmd, w, &BOX, e, saw_all, full);
-            scr.push(Section::Tool, lines);
+            // The live box already opened this section (direct_section).
+            scr.push_more(lines);
         }
         View::Stream {
             stream,

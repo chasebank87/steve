@@ -141,7 +141,12 @@ pub enum Section {
     Tool,
     Msg,
     User,
+    /// The one-line note above a run block: opens a section the block joins.
+    Note,
 }
+
+/// Blank rows above and below the text in the input box.
+const BOX_PAD: u16 = 1;
 
 pub fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
@@ -297,14 +302,18 @@ impl Screen {
         Ok(())
     }
 
-    fn section_gap(&mut self, k: Section) -> bool {
-        let gap = self.last != Section::None && !(k == Section::Tool && self.last == Section::Tool);
+    /// `boxed`: the section opens with a box top. Boxes always get a blank line
+    /// before them, unless their note line sits right above.
+    fn section_gap(&mut self, k: Section, boxed: bool) -> bool {
+        let gap = self.last != Section::None
+            && !(k == Section::Tool
+                && (self.last == Section::Note || (self.last == Section::Tool && !boxed)));
         self.last = k;
         gap
     }
 
     /// Put lines into scrollback, opening a new section (one blank line between
-    /// sections; tool activity that follows tool activity touches it).
+    /// sections; tool activity that follows tool activity or a note touches it).
     pub fn push(&mut self, k: Section, lines: Vec<String>) {
         self.push_inner(Some(k), lines)
     }
@@ -322,8 +331,11 @@ impl Screen {
         if !all.is_empty() {
             self.last = Section::User;
         }
+        let boxed = lines
+            .first()
+            .is_some_and(|l| crate::text::message::sanitize(l).trim_start().starts_with('╭'));
         if let Some(k) = k
-            && self.section_gap(k)
+            && self.section_gap(k, boxed)
         {
             all.push(String::new());
         }
@@ -389,7 +401,7 @@ impl Screen {
     pub fn fits(&self, above: usize, input_rows: Option<u16>, below: usize) -> bool {
         let rows = size().1;
         let lead = self.lead(above > 0).len();
-        let ih = input_rows.map(|r| r + 2).unwrap_or(0) as usize;
+        let ih = input_rows.map(|r| r + 2 + 2 * BOX_PAD).unwrap_or(0) as usize;
         lead + above + ih + below <= rows.saturating_sub(1).max(1) as usize
     }
 
@@ -408,7 +420,7 @@ impl Screen {
         above_all.extend(above.iter().cloned());
         let bw = card_width(Some(cols)) as u16;
         let ih = input
-            .map(|(i, _)| i.height(bw.saturating_sub(4)) + 2)
+            .map(|(i, _)| i.height(bw.saturating_sub(5)) + 2 + 2 * BOX_PAD)
             .unwrap_or(0);
         let max = rows.saturating_sub(1).max(1);
         // Too tall: drop rows from the top, so the end of a card and the keys to
@@ -469,11 +481,15 @@ impl Screen {
                             Span::styled("─ ", ch.border),
                             Span::styled(format!("{} ", ch.hint), dim()),
                         ]));
-                    // One column of air after the border (the cursor sits there when
-                    // the box is empty, so typing does not shift anything).
+                    // Air inside the frame: two columns after the border, and a blank
+                    // row above and below the text when there is room for them.
                     let mut inner = block.inner(r);
-                    inner.x += 1;
-                    inner.width = inner.width.saturating_sub(1);
+                    inner.x += 2;
+                    inner.width = inner.width.saturating_sub(3);
+                    if inner.height > 2 * BOX_PAD {
+                        inner.y += BOX_PAD;
+                        inner.height -= 2 * BOX_PAD;
+                    }
                     f.render_widget(block, r);
                     f.render_widget(&inp.ta, inner);
                 }
@@ -527,7 +543,7 @@ impl Screen {
     }
 
     /// Print straight to the terminal while released (append-only output). Opens a
-    /// section like push() does, without a viewport.
+    /// section like push() does, without a viewport. Callers open a command box.
     pub fn direct_section(&mut self, k: Section) -> bool {
         let pending = std::mem::take(&mut self.pending);
         let mut out = io::stdout();
@@ -537,7 +553,7 @@ impl Screen {
             }
             self.last = Section::User;
         }
-        let gap = self.section_gap(k);
+        let gap = self.section_gap(k, true);
         if gap {
             let _ = write!(out, "\r\n");
         }

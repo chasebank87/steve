@@ -26,6 +26,7 @@ pub struct Style {
     pub red: &'static str,
     pub green: &'static str,
     pub yellow: &'static str,
+    pub cyan: &'static str,
     pub nocolor: &'static str,
 }
 
@@ -38,6 +39,7 @@ pub const PLAIN: Style = Style {
     red: "",
     green: "",
     yellow: "",
+    cyan: "",
     nocolor: "",
 };
 
@@ -51,6 +53,7 @@ pub const fn ansi_style(border: &'static str) -> Style {
         red: "\x1b[31m",
         green: "\x1b[32m",
         yellow: "\x1b[33m",
+        cyan: "\x1b[36m",
         nocolor: "\x1b[39m",
     }
 }
@@ -1172,6 +1175,28 @@ pub fn final_box(
         w,
         st,
     })
+}
+
+/// The marker of the note line above a run box.
+pub const NOTE_MARK: &str = "◆";
+
+/// The one-line note above a run box: what the command is for, in the agent's words.
+/// Escapes and controls are dropped, whitespace (newlines too) is folded into single
+/// spaces, a lone trailing period goes, and the text is cut with … so the line is at
+/// most 2 + `w` columns (the width of the box under it). `None` when there is nothing
+/// to say, so no stray marker shows.
+pub fn note_line(why: &str, w: usize, st: &Style) -> Option<String> {
+    let s = crate::text::message::sanitize(why);
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = match s.strip_suffix('.') {
+        Some(t) if !t.ends_with('.') => t.trim_end().to_string(),
+        _ => s,
+    };
+    if s.is_empty() {
+        return None;
+    }
+    let t = trunc(&s, w as i64 - 2);
+    Some(format!("  {}{NOTE_MARK} {}{}", st.cyan, t.s, st.reset))
 }
 
 /// The approval box: the command in the header, the full command inside when the header

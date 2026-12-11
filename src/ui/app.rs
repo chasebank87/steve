@@ -7,8 +7,8 @@ use crate::readonly::classify;
 use crate::run::{self, Outcome, RunOpts, Signals};
 use crate::state::{self, Saved};
 use crate::text::block::{
-    ASK, BOX, BoxSpec, CARD, SPIN, approval_box, boxed, card_width, command_rows, left_room, plural,
-    title, wrap,
+    ASK, BOX, BoxSpec, CARD, SPIN, approval_box, box_width, boxed, card_width, command_rows,
+    fits_box, left_room, note_line, plural, title, wrap,
 };
 use crate::text::message::{ANSI_MSG, Message, PLAIN_MSG, msg_width};
 use crate::tools::{ToolCall, ToolReply, ToolRx, ToolTx};
@@ -299,7 +299,7 @@ impl App {
     }
 
     fn chrome(&self, hint: &str) -> Chrome {
-        let mut sub = self.model.clone();
+        let mut sub = short_model(&self.model);
         if self.kind.experimental().is_some() {
             sub.push_str(" · experimental");
         }
@@ -752,7 +752,9 @@ impl App {
         }
     }
 
-    async fn exec(&mut self, cmd: &str, read_only: bool, whole: bool) -> (String, bool) {
+    /// Run a command in a block, with the agent's note (`why`) on the line above it.
+    async fn exec(&mut self, cmd: &str, why: &str, read_only: bool, whole: bool) -> (String, bool) {
+        self.note_above(why);
         let o = RunOpts {
             read_only,
             whole,
@@ -764,17 +766,36 @@ impl App {
         }
     }
 
+    /// The note line that goes right above a run block (one section with it). Without
+    /// a terminal it is a plain line, never cut.
+    fn note_above(&mut self, why: &str) {
+        let w = if !self.scr.tty {
+            usize::MAX / 4
+        } else {
+            let cols = size().0;
+            if fits_box(Some(cols)) {
+                box_width(Some(cols))
+            } else {
+                (cols as usize).saturating_sub(3).max(8)
+            }
+        };
+        if let Some(l) = note_line(why, w, &BOX) {
+            self.scr.push(Section::Note, vec![l]);
+        }
+    }
+
     async fn tool_run(&mut self, cmd: String, why: String) -> (ToolReply, Flow) {
         if cmd.is_empty() {
             return (ToolReply::err("Empty command."), Flow::Go);
         }
         let v = classify(&cmd);
         if v.ok() || self.auto {
-            let (out, quit) = self.exec(&cmd, v.ok(), !v.ok()).await;
+            let (out, quit) = self.exec(&cmd, &why, v.ok(), !v.ok()).await;
             return (ToolReply::ok(out), if quit { Flow::Quit } else { Flow::Go });
         }
         let reason = ask_reason(&v);
         if !self.scr.tty {
+            self.note_above(&why);
             self.scr.push(
                 Section::Tool,
                 vec![
@@ -790,12 +811,19 @@ impl App {
             );
         }
         let d = self.approve(&cmd, &why, &reason).await;
-        self.decided(&cmd, d, "").await
+        self.decided(&cmd, &why, d, "").await
     }
 
     /// Carry out what the user decided in the approval box. `lead` starts the reply
     /// when the command ran.
-    async fn decided(&mut self, cmd: &str, d: Decision, lead: &str) -> (ToolReply, Flow) {
+    /// The run block gets `why` as its note; the approval box that showed it is gone.
+    async fn decided(
+        &mut self,
+        cmd: &str,
+        why: &str,
+        d: Decision,
+        lead: &str,
+    ) -> (ToolReply, Flow) {
         match d {
             Decision::Cancel => (
                 ToolReply::ok(
@@ -821,7 +849,7 @@ impl App {
                 } else {
                     String::new()
                 };
-                let (out, quit) = self.exec(&c, false, true).await;
+                let (out, quit) = self.exec(&c, why, false, true).await;
                 (
                     ToolReply::ok(format!("{lead}{prefix}{out}")),
                     if quit { Flow::Quit } else { Flow::Go },
@@ -1128,14 +1156,15 @@ impl App {
                         if direct {
                             let card = record(self, "run");
                             self.scr.push(Section::Tool, card);
-                            let (out, quit) = self.exec(&cmd, ro, false).await;
+                            // The card above already explains it: no note line.
+                            let (out, quit) = self.exec(&cmd, "", ro, false).await;
                             return (
                                 ToolReply::ok(format!("{lead}{out}")),
                                 if quit { Flow::Quit } else { Flow::Go },
                             );
                         }
                         let d = self.approve(&cmd, &expl, &reason).await;
-                        return self.decided(&cmd, d, lead).await;
+                        return self.decided(&cmd, &expl, d, lead).await;
                     }
                     Act::Submit(t) => {
                         let card = record(self, "not run");
@@ -1551,4 +1580,37 @@ fn one_line(s: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("");
     l.chars().take(300).collect()
+}
+
+/// A model id as people say it: `claude-haiku-5-5` is "haiku 5.5",
+/// `claude-sonnet-5` is "sonnet 5". Anything else is shown as given.
+pub fn short_model(m: &str) -> String {
+    let Some(rest) = m.strip_prefix("claude-") else {
+        return m.to_string();
+    };
+    let mut parts = rest.split('-');
+    let Some(family) = parts.next() else {
+        return m.to_string();
+    };
+    let nums: Vec<&str> = parts.collect();
+    let numeric = |p: &&str| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit());
+    if nums.is_empty() || nums.len() > 2 || !nums.iter().all(numeric) {
+        return m.to_string();
+    }
+    format!("{family} {}", nums.join("."))
+}
+
+#[cfg(test)]
+mod short_model_tests {
+    use super::short_model;
+
+    #[test]
+    fn names() {
+        assert_eq!(short_model("claude-haiku-5-5"), "haiku 5.5");
+        assert_eq!(short_model("claude-sonnet-5"), "sonnet 5");
+        assert_eq!(short_model("claude-opus-4-8"), "opus 4.8");
+        assert_eq!(short_model("sonnet"), "sonnet");
+        assert_eq!(short_model("gpt-6-luna"), "gpt-6-luna");
+        assert_eq!(short_model("claude-opus-4-5-20251101"), "claude-opus-4-5-20251101");
+    }
 }
