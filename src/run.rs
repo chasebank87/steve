@@ -13,6 +13,7 @@ use crate::text::block::{
     fits_box, gap_row, left_room, live_box, may_prompt, rule, title,
 };
 use crate::ui::term::{Fixed, Screen, Section, size};
+use crate::{atuin, stall};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::termios::{self, LocalFlags, SetArg, Termios};
 use nix::unistd::Pid;
@@ -166,10 +167,12 @@ impl Utf8 {
 /// Every process under `pid` (children first found, deepest first).
 pub fn descendants(pid: u32) -> Vec<u32> {
     let mut v = vec![];
-    if let Ok(o) = std::process::Command::new("/usr/bin/pgrep")
-        .args(["-P", &pid.to_string()])
-        .output()
-    {
+    let mut c = std::process::Command::new("/usr/bin/pgrep");
+    c.args(["-P", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped());
+    if let Ok(o) = crate::atuin::spawn(&mut c).and_then(|ch| ch.wait_with_output()) {
         for l in String::from_utf8_lossy(&o.stdout).lines() {
             if let Ok(k) = l.trim().parse::<u32>() {
                 v.extend(descendants(k));
@@ -258,6 +261,10 @@ pub struct RunOpts {
     /// Show a command the header cuts in full in the finished box.
     pub whole: bool,
     pub timeout: u64,
+    /// Where the command runs (steve's own folder), for Atuin's record of it.
+    pub cwd: std::path::PathBuf,
+    /// Why it runs, in the agent's words: Atuin's --intent.
+    pub intent: String,
 }
 
 pub enum Outcome {
@@ -273,6 +280,10 @@ enum View {
         fixed: Fixed,
         last: Instant,
         n: usize,
+        /// When output last came.
+        fed: Instant,
+        /// Samples what a quiet command is reading (from the stall threshold on).
+        sampler: Option<stall::Sampler>,
     },
     Stream {
         stream: Stream,
@@ -361,6 +372,8 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
                 fixed: Fixed::new(top),
                 last: Instant::now(),
                 n: 0,
+                fed: Instant::now(),
+                sampler: None,
             };
         }
     } else {
@@ -394,9 +407,15 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
     if o.read_only {
         c.envs(git_safe_env());
     }
-    let mut child = match c.spawn() {
+    // Atuin's history gets the command too (on a thread; never waited for).
+    let record = atuin::Record::start(cmd, &o.cwd, &o.intent);
+    let spawned = atuin::spawn_async(&mut c);
+    let mut child = match spawned {
         Ok(ch) => ch,
         Err(e) => {
+            if let Some(r) = record {
+                r.end(127, start.elapsed());
+            }
             let e = Exit {
                 err: Some(e.to_string()),
                 ..Default::default()
@@ -406,6 +425,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
         }
     };
     let pid = child.id().unwrap_or(0);
+    let quiet = stall::threshold();
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
     let (mut b1, mut b2) = (vec![0u8; 16384], vec![0u8; 16384]);
@@ -420,7 +440,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
     let deadline = (o.timeout > 0).then(|| start + Duration::from_secs(o.timeout));
     let mut timed_out = false;
 
-    draw(&mut view, cmd, start);
+    draw(&mut view, cmd, start, quiet);
     loop {
         let mut chunk: Option<String> = None;
         tokio::select! {
@@ -448,7 +468,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
             _ = sig.hup.recv() => { quit = true; kill_tree(pid, Signal::SIGHUP); grace.get_or_insert((Instant::now(), Duration::from_secs(2))); }
             _ = sig.winch.recv() => {
                 if let View::Box { fixed, .. } = &mut view { fixed.clear(); }
-                draw(&mut view, cmd, start);
+                draw(&mut view, cmd, start, quiet);
             }
             _ = tick.tick() => {
                 if let Some(d) = deadline && !timed_out && Instant::now() >= d {
@@ -471,7 +491,16 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
                     let s = stream.idle();
                     if !s.is_empty() { let _ = io::stdout().write_all(s.as_bytes()); let _ = io::stdout().flush(); }
                 }
-                draw(&mut view, cmd, start);
+                // Quiet for a while: find out what it is reading (off this thread).
+                if let View::Box { fed, sampler, .. } = &mut view {
+                    let stalled = fed.elapsed() >= quiet && status.is_none();
+                    if stalled && sampler.is_none() && pid > 0 {
+                        *sampler = Some(stall::Sampler::start(pid, o.cwd.clone()));
+                    } else if !stalled {
+                        *sampler = None;
+                    }
+                }
+                draw(&mut view, cmd, start, quiet);
             }
         }
         if let Some(raw) = chunk {
@@ -480,7 +509,7 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
             if let View::Box { last, .. } = &view
                 && last.elapsed() >= Duration::from_millis(66)
             {
-                draw(&mut view, cmd, start);
+                draw(&mut view, cmd, start, quiet);
             }
         }
         if eo && ee && status.is_some() {
@@ -501,11 +530,21 @@ pub async fn run(scr: &mut Screen, sig: &mut Signals, cmd: &str, o: RunOpts) -> 
             break;
         }
     }
+    if let View::Box { sampler, .. } = &mut view {
+        *sampler = None;
+    }
     let secs = start.elapsed().as_secs_f64();
     let (code, sg) = match status {
         Some(s) => (s.code(), s.signal().map(sig_name)),
         None => (None, Some("SIGKILL".into())),
     };
+    if let Some(r) = record {
+        let c = match status {
+            Some(s) => s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(9)),
+            None => 128 + 9,
+        };
+        r.end(c, start.elapsed());
+    }
     let e = Exit {
         code,
         sig: sg.clone(),
@@ -561,7 +600,10 @@ fn out_plain(s: &str) {
 
 fn data(view: &mut View, raw: &str, cols: u16) {
     match view {
-        View::Box { out, .. } => out.feed(raw),
+        View::Box { out, fed, .. } => {
+            out.feed(raw);
+            *fed = Instant::now();
+        }
         View::Stream {
             stream,
             out_count,
@@ -602,12 +644,14 @@ fn data(view: &mut View, raw: &str, cols: u16) {
     }
 }
 
-fn draw(view: &mut View, cmd: &str, start: Instant) {
+fn draw(view: &mut View, cmd: &str, start: Instant, quiet: Duration) {
     if let View::Box {
         out,
         fixed,
         last,
         n,
+        fed,
+        sampler,
     } = view
     {
         let (cols, rows) = size();
@@ -615,15 +659,21 @@ fn draw(view: &mut View, cmd: &str, start: Instant) {
             return;
         }
         let r = (rows.saturating_sub(5) as usize).clamp(1, 10);
-        let lines = live_box(
-            out,
-            cmd,
-            box_width(Some(cols)),
-            &BOX,
-            start.elapsed().as_secs_f64(),
-            *n,
-            r,
-        );
+        let w = box_width(Some(cols));
+        let secs = start.elapsed().as_secs_f64();
+        let lines = if fed.elapsed() >= quiet {
+            let reading = sampler.as_ref().and_then(|s| s.latest()).unwrap_or_default();
+            let foot = block::still_running(
+                reading.path.as_deref(),
+                reading.cloud,
+                fed.elapsed().as_secs(),
+                w,
+                &BOX,
+            );
+            block::live_box_foot(out, cmd, w, &BOX, secs, *n, r, &foot)
+        } else {
+            live_box(out, cmd, w, &BOX, secs, *n, r)
+        };
         *n += 1;
         *last = Instant::now();
         fixed.draw(&lines);

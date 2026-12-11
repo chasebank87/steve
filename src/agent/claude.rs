@@ -16,17 +16,23 @@ use tokio::sync::mpsc;
 /// handshake: the CLI says so and falls back, and mcp_handle answers it.
 const MCP_PROTOCOL: &str = "2025-11-25";
 
-const ALLOWED: &[&str] = &[
+const ALLOWED_BASE: &[&str] = &[
     "Read",
     "Grep",
     "Glob",
-    "mcp__steve__run",
-    "mcp__steve__suggest_command",
-    "mcp__steve__ask_user",
     "mcp__atuin__atuin_history",
     "mcp__atuin__atuin_output",
     "mcp__atuin__atuin_output_search",
 ];
+
+/// claude's own read-only tools, Atuin's lookups, and every one of steve's tools.
+fn allowed() -> Vec<String> {
+    ALLOWED_BASE
+        .iter()
+        .map(|s| s.to_string())
+        .chain(tools::NAMES.iter().map(|n| format!("mcp__steve__{n}")))
+        .collect()
+}
 /// Files no agent's own Read tool may open (claude's rule syntax; cursor uses the same).
 pub const SECRET_READS: &[&str] = &[
     "Read(**/.env*)",
@@ -73,11 +79,13 @@ pub fn argv(o: &SessionOpts) -> Vec<String> {
     if !o.effort.is_empty() {
         a.extend(["--effort".into(), o.effort.clone()]);
     }
-    a.extend(["--allowedTools".into(), ALLOWED.join(",")]);
+    a.extend(["--allowedTools".into(), allowed().join(",")]);
     let deny: Vec<&str> = SECRET_READS.iter().chain(DISALLOWED).copied().collect();
     a.extend(["--disallowedTools".into(), deny.join(",")]);
-    if o.atuin && super::which("atuin").is_some() {
-        let cfg = json!({"mcpServers": {"atuin": {"type": "stdio", "command": "atuin", "args": ["mcp"], "alwaysLoad": true}}});
+    if o.atuin
+        && let Some(atuin) = crate::atuin::exe()
+    {
+        let cfg = json!({"mcpServers": {"atuin": {"type": "stdio", "command": atuin.to_string_lossy(), "args": ["mcp"], "alwaysLoad": true}}});
         a.extend(["--mcp-config".into(), cfg.to_string()]);
     }
     if let Some(id) = &o.resume {
@@ -102,8 +110,7 @@ pub fn start(o: SessionOpts) -> Result<Handle, String> {
         .process_group(0)
         // Not killed when steve exits: after stdin closes it saves the session and exits.
         .kill_on_drop(false);
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::atuin::spawn_async(&mut cmd)
         .map_err(|e| format!("cannot start claude: {e}"))?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -276,7 +283,9 @@ impl State {
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .filter(|t| !ALLOWED.contains(t) && !t.starts_with("mcp__atuin__"))
+                        .filter(|t| {
+                            !allowed().iter().any(|a| a == t) && !t.starts_with("mcp__atuin__")
+                        })
                         .map(str::to_string)
                         .collect();
                     if !extra.is_empty() && !self.warned {

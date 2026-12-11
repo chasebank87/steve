@@ -1041,6 +1041,76 @@ pub fn live_box(
     })
 }
 
+/// The live box with another footer (a command that has gone quiet), and an optional
+/// line under the box.
+#[allow(clippy::too_many_arguments)]
+pub fn live_box_foot(
+    o: &Output,
+    cmd: &str,
+    w: usize,
+    st: &Style,
+    secs: f64,
+    n: usize,
+    rows: usize,
+    foot: &(String, String, Option<String>),
+) -> Vec<String> {
+    let mut v = live_box(o, cmd, w, st, secs, n, rows);
+    if let Some(last) = v.last_mut() {
+        *last = format!("  {}", rule(false, &foot.0, &foot.1, w, st));
+    }
+    if let Some(u) = &foot.2 {
+        v.push(format!("    {u}"));
+    }
+    v
+}
+
+/// The footer of a command with no new output for `quiet` seconds: "still running ·
+/// reading <path>" (path cut in the middle to fit), or "still running · no new output
+/// for 2m"; just "reading <path>" in a narrow box. A cloud note goes on the right of the footer when the path keeps at least
+/// 16 columns, else on a line under the box. Returns (left, right, line under).
+pub fn still_running(
+    path: Option<&str>,
+    cloud: Option<&str>,
+    quiet: u64,
+    w: usize,
+    st: &Style,
+) -> (String, String, Option<String>) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let note = cloud.map(|c| format!("{}{}{c}{}", st.dim, st.yellow, st.reset));
+    let Some(p) = path else {
+        let left = format!(
+            "{}still running · no new output for {}{}",
+            st.dim,
+            crate::stall::coarse(quiet),
+            st.reset
+        );
+        return (left, String::new(), None);
+    };
+    // Narrow boxes drop "still running · " so the path keeps some room.
+    let lead = if left_room(w, "") - 24 >= 12 {
+        "still running · reading "
+    } else {
+        "reading "
+    };
+    let fits = |right: &str| left_room(w, right) - width(lead) as i64;
+    let (right, under) = match &note {
+        Some(n) if fits(n) >= 16 => (n.clone(), None),
+        Some(n) => (String::new(), Some(n.clone())),
+        None => (String::new(), None),
+    };
+    let room = fits(&right).max(4) as usize;
+    let shown = crate::stall::short_path(path_clean(p).as_str(), &home, room);
+    (
+        format!("{}{lead}{shown}{}", st.dim, st.reset),
+        right,
+        under,
+    )
+}
+
+fn path_clean(p: &str) -> String {
+    crate::text::message::sanitize(p)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Exit {
     pub code: Option<i32>,
@@ -1177,6 +1247,25 @@ pub fn final_box(
     })
 }
 
+/// The note above a run box: the agent's why, then its heads-up that the command is
+/// slow ("Sizing Documents · this can take a few minutes").
+pub fn note_text(why: &str, slow: &str) -> String {
+    let fold = |s: &str| {
+        let s = crate::text::message::sanitize(s);
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (why, slow) = (fold(why), fold(slow));
+    let why = match why.strip_suffix('.') {
+        Some(t) if !t.ends_with('.') && !slow.is_empty() => t.trim_end().to_string(),
+        _ => why,
+    };
+    match (why.is_empty(), slow.is_empty()) {
+        (_, true) => why,
+        (true, false) => slow,
+        (false, false) => format!("{why} · {slow}"),
+    }
+}
+
 /// The marker of the note line above a run box.
 pub const NOTE_MARK: &str = "◆";
 
@@ -1195,7 +1284,19 @@ pub fn note_line(why: &str, w: usize, st: &Style) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let t = trunc(&s, w as i64 - 2);
+    let room = w as i64 - 2;
+    // "why · slow" (note_text): when both do not fit, the why is cut first, so the
+    // heads-up stays readable while the command runs.
+    if UnicodeWidthStr::width(s.as_str()) as i64 > room
+        && let Some((why, slow)) = s.rsplit_once(" · ")
+    {
+        let left = room - UnicodeWidthStr::width(slow) as i64 - 3;
+        if left >= 8 {
+            let t = trunc(why, left);
+            return Some(format!("  {}{NOTE_MARK} {} · {slow}{}", st.cyan, t.s, st.reset));
+        }
+    }
+    let t = trunc(&s, room);
     Some(format!("  {}{NOTE_MARK} {}{}", st.cyan, t.s, st.reset))
 }
 

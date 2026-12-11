@@ -815,3 +815,63 @@ fn note_line_exact_fit_not_cut() {
     assert_eq!(width(&l), 43);
     assert!(l.ends_with('…'));
 }
+
+#[test]
+fn note_text_adds_the_slow_hint() {
+    assert_eq!(note_text("Sizing Documents", "this can take a few minutes"), "Sizing Documents · this can take a few minutes");
+    assert_eq!(note_text("Sizing Documents.", "slow\nnetwork"), "Sizing Documents · slow network");
+    assert_eq!(note_text("Sizing Documents", "  "), "Sizing Documents");
+    assert_eq!(note_text("", "this can take a while"), "this can take a while");
+    let l = note_line(&note_text("Sizing Documents", "this can take a few minutes"), 77, &A).unwrap();
+    assert_eq!(l, "  \x1b[36m◆ Sizing Documents · this can take a few minutes\x1b[0m", "the whole note is cyan");
+}
+
+#[test]
+fn quiet_footer() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let (l, r, u) = still_running(Some(&format!("{home}/Documents/work")), None, 40, 77, &P);
+    assert_eq!(l, "still running · reading ~/Documents/work");
+    assert!(r.is_empty() && u.is_none());
+    let (l, _, _) = still_running(None, None, 130, 77, &P);
+    assert_eq!(l, "still running · no new output for 2m");
+    // A cloud note on the right when there is room, else under the box.
+    let (l, r, u) = still_running(Some("/Users/x/Documents"), Some("iCloud folder, slow"), 40, 77, &P);
+    assert_eq!(r, "iCloud folder, slow");
+    assert!(u.is_none());
+    assert!(l.ends_with("/Users/x/Documents"));
+    let deep = format!("/{}", ["very", "deep", "folder", "names", "here"].repeat(6).join("/"));
+    for w in [30usize, 40, 60, 77] {
+        let (l, r, u) = still_running(Some(&deep), Some("iCloud folder, slow"), 40, w, &P);
+        let line = rule(false, &l, &r, w, &P);
+        assert_eq!(width(&line), w, "w={w} {line:?}");
+        assert!(l.contains('…'), "the path is cut in the middle: {l:?}");
+        assert!(l.ends_with("here"), "{l:?}");
+        assert!(r.is_empty() != u.is_none(), "the note is in one place");
+        assert!(strip(&line).contains("iCloud") || u.is_some());
+    }
+    let o = Output::default();
+    let foot = still_running(Some(&deep), Some("iCloud folder, slow"), 40, 30, &A);
+    let b = live_box_foot(&o, "du -sh ~/Documents", 30, &A, 41.0, 3, 10, &foot);
+    assert!(strip(b.last().unwrap()).trim() == "iCloud folder, slow" || strip(&b[b.len() - 1]).contains("iCloud"));
+    let foot = still_running(Some("/a/b"), None, 40, 60, &A);
+    let b = live_box_foot(&o, "du -sh ~/Documents", 60, &A, 41.0, 3, 10, &foot);
+    assert!(strip(b.last().unwrap()).contains("still running · reading /a/b"));
+    assert!(!strip(&b.join("\n")).contains("Ctrl-C stops"));
+}
+
+#[test]
+fn note_line_keeps_the_slow_hint() {
+    let s = steve::text::block::note_text(
+        "Checking which folders under Library use the most space",
+        "this can take a few minutes",
+    );
+    for w in [48usize, 50, 77] {
+        let l = note_line(&s, w, &P).unwrap();
+        assert!(width(&l) <= w + 2, "w={w} {l:?}");
+        assert!(l.ends_with(" · this can take a few minutes"), "w={w} {l:?}");
+        assert!(l.contains('…'), "the why is cut first: {l:?}");
+    }
+    // Too narrow for both: the whole line is cut as before.
+    let l = note_line(&s, 30, &P).unwrap();
+    assert!(width(&l) <= 32 && l.ends_with('…'), "{l:?}");
+}

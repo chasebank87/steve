@@ -1,5 +1,6 @@
-//! steve's own tools (run, suggest_command, ask_user): their schemas, and the MCP
-//! JSON-RPC handling shared by the claude control channel and `steve mcp`.
+//! steve's own tools (run, suggest_command, ask_user, remember, forget,
+//! history_search): their schemas, and the MCP JSON-RPC handling shared by the claude
+//! control channel and `steve mcp`. Every backend reaches the same list.
 
 use serde_json::{Value, json};
 use std::future::Future;
@@ -7,6 +8,16 @@ use tokio::sync::{mpsc, oneshot};
 
 pub const SERVER: &str = "steve";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// steve's tool names. Allowlists elsewhere (claude's --allowedTools) are built from it.
+pub const NAMES: [&str; 6] = [
+    "run",
+    "suggest_command",
+    "ask_user",
+    "remember",
+    "forget",
+    "history_search",
+];
 
 /// A tool call on its way to the TUI, with the channel for its answer.
 pub struct ToolCall {
@@ -72,7 +83,8 @@ pub fn tool_list() -> Value {
             "description": "Run one zsh command line on the user's Mac, in the current directory, and get its output (stdout and stderr together, then the exit status; long output is cut in the middle). Read-only commands run at once. Anything else is shown to the user, who can run it, edit it or refuse with a reason. Commands run non-interactively: no pagers, editors or full-screen programs. Each call is a fresh shell, so cd does not carry over.",
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command line. Combine steps with pipes or &&."},
-                "why": {"type": "string", "description": "Shown to the user on one line above the command: what you are doing, present tense, 4-10 words, no trailing period (e.g. Checking which folders use the most space)."}
+                "why": {"type": "string", "description": "Shown to the user on one line above the command: what you are doing, present tense, 4-10 words, no trailing period (e.g. Checking which folders use the most space)."},
+                "slow": {"type": "string", "description": "Only when you expect the command to take more than a few seconds (scans of big folders, network calls, builds): a short heads-up shown after the why, e.g. this can take a few minutes."}
             }, "required": ["command", "why"], "additionalProperties": false}
         },
         {
@@ -87,6 +99,29 @@ pub fn tool_list() -> Value {
                 "multi_select": {"type": "boolean", "description": "True when the user may pick several options."},
                 "allow_custom": {"type": "boolean", "description": "Offer a 'type something else' answer. Default true."}
             }, "required": ["question", "options"], "additionalProperties": false}
+        },
+        {
+            "name": "remember",
+            "description": "Save one short fact about the user for later sessions (synced across their Macs): a preference (prefers trash over rm), a fact about their machine (~/Documents is synced by iCloud), what they call themselves. Only what will help later; never secrets, tokens, passwords, file contents or command output. The user sees what you saved.",
+            "inputSchema": {"type": "object", "properties": {
+                "fact": {"type": "string", "description": "One line, at most 200 characters, written about the user (e.g. Prefers eza over ls). With kind name: just the name."},
+                "kind": {"type": "string", "enum": ["fact", "name"], "description": "name when the user tells you what to call them. Default fact."}
+            }, "required": ["fact"], "additionalProperties": false}
+        },
+        {
+            "name": "forget",
+            "description": "Delete a saved fact when the user asks, or when it is wrong or out of date.",
+            "inputSchema": {"type": "object", "properties": {
+                "fact": {"type": "string", "description": "The fact's number from your memory list (e.g. 3), words from its text, or name to forget the user's name."}
+            }, "required": ["fact"], "additionalProperties": false}
+        },
+        {
+            "name": "history_search",
+            "description": "Search the user's shell history (Atuin) for past commands, for questions like how did I do X last time. Returns up to 20 matching commands with time, exit status, duration and folder. Read-only.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "Words the command contains, e.g. ffmpeg or docker compose."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "How many results. Default 20."}
+            }, "required": ["query"], "additionalProperties": false}
         }
     ]})
 }
@@ -136,7 +171,7 @@ where
                 .unwrap_or("")
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            if !matches!(name.as_str(), "run" | "suggest_command" | "ask_user") {
+            if !NAMES.contains(&name.as_str()) {
                 return Some(rpc_error(&id, -32602, &format!("unknown tool {name}")));
             }
             let r = call(name, args).await;
@@ -169,7 +204,7 @@ pub fn short_name(name: &str) -> &str {
 /// True for a tool name that is one of steve's own tools, however the CLI spells it.
 pub fn is_steve_tool(name: &str) -> bool {
     let s = short_name(name);
-    s != name && matches!(s, "run" | "suggest_command" | "ask_user")
+    s != name && NAMES.contains(&s)
 }
 
 #[cfg(test)]
@@ -214,9 +249,34 @@ mod tests {
     }
 
     #[test]
+    fn every_listed_tool_is_allowed() {
+        let list = tool_list();
+        let mut names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        let mut want = NAMES.to_vec();
+        want.sort_unstable();
+        assert_eq!(names, want);
+        let call = |n: String, _: Value| async move { ToolReply::ok(n) };
+        for n in NAMES {
+            let m = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":n,"arguments":{}}});
+            let r = block(mcp_handle(&m, call)).unwrap();
+            assert_eq!(r["result"]["content"][0]["text"], n);
+        }
+        let m = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"Bash","arguments":{}}});
+        assert!(block(mcp_handle(&m, call)).unwrap()["error"].is_object());
+    }
+
+    #[test]
     fn names() {
         assert!(is_steve_tool("mcp__steve__run"));
         assert!(is_steve_tool("steve-ask_user"));
+        assert!(is_steve_tool("mcp__steve__remember"));
+        assert!(is_steve_tool("steve_history_search"));
         assert!(!is_steve_tool("run"));
         assert!(!is_steve_tool("mcp__other__run"));
     }

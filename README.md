@@ -61,12 +61,18 @@ PATH.
 | first box | ↑ | continues this shell's last conversation |
 | box | Esc, Ctrl-C or Ctrl-D (empty) | back to the prompt |
 | box | Ctrl-T, `/agent NAME` | switches agent; `/model NAME` switches model |
+| box | `/memory`, `/forget N` | lists what steve remembers; removes fact N |
+| name card (first launch) | Enter, Esc, Ctrl-C | saves your name; skips, and steve does not ask again; leaves, and steve asks next time |
+| remember or forget card | y or Enter, n or Esc | saves (or forgets) the fact the agent proposed; drops it |
 | suggestion | Tab | puts the command on your prompt to edit or run |
 | suggestion | Enter | runs it now, in a box; the agent sees the output. A command that deletes files, or one suggested in the middle of a task, gets the approval box first |
 | approval | y or Enter, n, e, a | run, refuse (with a reason), edit, yes to all |
 | question | ↑ ↓, 1-9, Space, Enter, Esc | move, pick, toggle (multi-select), confirm, skip |
 | running command | Ctrl-C | stops the command; a second Ctrl-C kills it |
 | agent working | Esc or Ctrl-C | stops the agent's turn |
+
+The first time steve opens, it asks what to call you before the request box. This card
+is local; no agent starts until you answer or skip.
 
 A card (suggestion, approval, question) ignores keys for a moment after it appears, and
 for as long as you keep typing. If you were typing a reply while the agent worked, those
@@ -78,6 +84,14 @@ work. Commands that may prompt (sudo, ssh, read, git push and others) print thei
 output line by line under a header instead of in a redrawn box. If a command changes
 the terminal's settings while it runs (a password prompt does), steve stops redrawing
 and continues the same way.
+
+When a command prints nothing for 30 seconds, the footer of its box changes from
+"Ctrl-C stops" to "still running · reading ~/Documents/work", the folder or file the
+command has open at that moment. steve checks with `lsof` every 3 seconds, and only
+after those 30 seconds. If no folder or file is open, the footer says "still running ·
+no new output for 2m". A folder that iCloud syncs (Desktop, Documents, iCloud Drive)
+adds "iCloud folder, slow" in yellow. The agent can also mark a command as slow ahead of
+time; its note then reads "◆ Sizing Documents · this can take a few minutes".
 
 What runs without asking: `ls`, `du`, `df`, `find`, `stat`, `grep`, `head`, `sort` and
 similar commands, joined with pipes, `&&` or `;`, with `2>/dev/null`. File reads that
@@ -97,7 +111,8 @@ their test cases are in `src/readonly.rs` and `tests/readonly.rs`.
 | opencode | OpenCode | ACP | experimental: needs a logged-in provider |
 | muse | Muse Code | ACP, steve's MCP server from a trusted workspace | experimental: slow; its own read tool can open any file |
 
-steve's tools (`run`, `suggest_command`, `ask_user`) reach every agent as MCP tools.
+steve's tools (`run`, `suggest_command`, `ask_user`, `remember`, `forget`,
+`history_search`) reach every agent as MCP tools.
 Claude gets them in-process; the others start `steve mcp`, a small stdio server that
 passes each call to the steve window over a private unix socket with a random token.
 A call can wait a long time for your answer or a long command, so steve raises the
@@ -144,7 +159,9 @@ model = "gpt-6-luna"
 | `STEVE_EFFORT` | `low` | reasoning effort for the starting agent |
 | `STEVE_TIMEOUT` | `0` | seconds before a command is stopped; 0 means no limit |
 | `STEVE_BIN` | | the binary the plugin runs |
-| `STEVE_STATE_DIR` | `~/.local/state/steve` | per-shell state and agent folders |
+| `STEVE_STATE_DIR` | `~/.local/state/steve` | per-shell state, agent folders, the habits cache |
+| `STEVE_ATUIN` | `atuin` on PATH | the Atuin binary; `off` turns off history, memory and habits |
+| `STEVE_STALL_SECS` | `30` | seconds without output before a command's footer says what it is reading |
 | `STEVE_DEBUG_LOG` | | file for a layout and protocol trace (it holds conversation text) |
 
 Effort is `low` by default. The first turn decides between a quick suggestion and a
@@ -158,6 +175,51 @@ ID). steve sends the recent ones with your first message, plus the last command'
 output when Atuin captured it. Commands that start with a space or look like they hold
 a secret (token, secret, password, api key, bearer, authorization) are sent only as
 "(private command, not shown)".
+
+## Atuin and memory
+
+steve uses [Atuin](https://atuin.sh) when it is installed. Without it, steve works the
+same, with no memory. If Atuin is installed but its KV store fails, steve says once
+that memory is off. If Atuin hangs, steve waits for it once (3 s, on a first launch)
+and then does not wait again for a day.
+
+**History.** Every command steve runs goes into your Atuin history with
+`--author steve --author-kind agent`, the agent's note as the intent, the exit status,
+the duration and the folder it ran in. Ctrl-R and `atuin search` find them, and
+`atuin search --author steve` lists only those. steve skips commands that start with a
+space or look like they hold a secret: the plugin's rule for context, plus inline
+passwords (`user:pass@` in a URL, `mysql -p…`, `sshpass -p`, `curl -u user:pass`),
+webhook URLs and token shapes. A failed Atuin call never holds up the command.
+
+**Memory.** steve keeps short facts about you in Atuin's KV store, namespace `steve`.
+If Atuin sync is on, the facts reach your other Macs. The agent saves a fact with its
+`remember` tool ("prefers trash over rm", "~/Documents is synced by iCloud") and
+deletes one with `forget`. Each one asks you first in a small card (Enter saves, Esc
+drops), so text the agent read in a file or in command output cannot leave a note
+behind on its own. `/memory` lists the facts and `/forget N` removes one.
+
+| key | holds |
+|---|---|
+| `name` | what to call you |
+| `name.skipped` | you skipped the name card |
+| `fact.<unix time>-<words>` | one fact, at most 200 characters |
+
+steve keeps at most 40 facts and deletes the oldest past that. The system prompt gets
+the newest ones that fit in 1,500 characters, as notes that never change the rules on
+asking, deleting or secrets. `remember` refuses text that looks like a secret
+(passwords, PINs, tokens, keys, long random strings), command output (more than one
+line), and rules about approving or running commands ("always run … without asking"). To look at or edit the store yourself, run
+`atuin kv list -n steve` and `atuin kv get -n steve <key>`.
+
+**Past commands.** When you ask "how did I do X last time", claude looks it up with
+Atuin's MCP tools. The other agents use steve's `history_search` tool, which runs
+`atuin search` and masks commands that look like they hold a secret.
+
+**Habits.** Once a day, steve counts the first word of your last 3,000 commands in
+Atuin (yours, not an agent's) and keeps the 10 most used in `habits.json` in
+`STEVE_STATE_DIR`. The system prompt lists them ("The user often uses: eza, rg, …"),
+so suggestions use your tools. The count runs in the background and is used from the
+next session on. An Atuin without `search --author` falls back to `atuin stats`.
 
 ## Without a terminal
 
@@ -177,6 +239,15 @@ pyte. They need a Python with `pyte` installed:
 ```sh
 STEVE_E2E_BIN=target/release/steve STEVE_E2E_TMP=/some/scratch/dir \
   python -I tests/e2e/scenarios.py            # or name scenarios: s2 s4 s11
+```
+
+`tests/e2e/regress.py` plays scripted turns with a fake claude (`fake_claude.py`) and a
+fake atuin (`fake_atuin.py`), so the checks never touch your real Atuin history or KV
+store:
+
+```sh
+STEVE_E2E_BIN=target/release/steve STEVE_E2E_TMP=/some/scratch/dir \
+  python -I tests/e2e/regress.py r15_stall_footer r16_name_card
 ```
 
 `.scratch/steve/spec.md` describes the architecture and the decisions behind it.

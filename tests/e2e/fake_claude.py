@@ -55,6 +55,11 @@ class Interrupted(Exception):
 def handle_control(m):
     """Answer a control request; raise Interrupted on an interrupt."""
     req = m.get("request", {})
+    if req.get("subtype") == "initialize":
+        tl = req.get("sdkMcpServerManifests", {}).get("steve", {}).get("toolsListResult", {})
+        allowed = args[args.index("--allowedTools") + 1] if "--allowedTools" in args else ""
+        log(event="init", system="\n".join(req.get("systemPrompt") or []),
+            tools=[t["name"] for t in tl.get("tools", [])], allowed=allowed)
     out({"type": "control_response", "response": {"subtype": "success", "request_id": m.get("request_id"), "response": {}}})
     if req.get("subtype") == "interrupt":
         log(event="interrupt")
@@ -107,7 +112,7 @@ def main():
             continue
         if m.get("type") != "user":
             continue
-        log(event="user", text=m["message"]["content"][-200:])
+        log(event="user", text=m["message"]["content"][-4000:])
         if resume == "missing":
             out({"type": "result", "subtype": "error_during_execution", "session_id": session, "errors": [f"No conversation found with session ID: {resume}"]})
             sys.exit(1)

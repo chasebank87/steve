@@ -3,12 +3,13 @@
 
 use crate::agent::{self, Ev, Handle, Kind, McpLaunch, SessionOpts};
 use crate::config::Config;
+use crate::memory::{self, Memory};
 use crate::readonly::classify;
 use crate::run::{self, Outcome, RunOpts, Signals};
 use crate::state::{self, Saved};
 use crate::text::block::{
     ASK, BOX, BoxSpec, CARD, SPIN, approval_box, box_width, boxed, card_width, command_rows,
-    fits_box, left_room, note_line, plural, title, wrap,
+    fits_box, left_room, note_line, note_text, plural, title, wrap,
 };
 use crate::text::message::{ANSI_MSG, Message, PLAIN_MSG, msg_width};
 use crate::tools::{ToolCall, ToolReply, ToolRx, ToolTx};
@@ -106,10 +107,75 @@ pub struct App {
     action: (&'static str, String),
     notes: Vec<String>,
     args: Args,
+    /// What steve remembers (Atuin KV), once loaded.
+    memory: Option<Memory>,
+    /// The memory still loading.
+    mem_task: Option<JoinHandle<Memory>>,
+    /// The tools the user runs most (cached Atuin summary).
+    habits: Vec<String>,
+    /// The name to greet in the first box after the name card ("Hi Sam. Ask steve…").
+    hello: Option<String>,
+    /// Atuin did not answer a long wait (now or within the last day): later waits for
+    /// memory are short, so a hung Atuin never slows every launch.
+    mem_slow: bool,
+    /// The running agent has the memory (in its system prompt or a message); if not,
+    /// the next message carries it.
+    mem_in_prompt: bool,
+}
+
+/// The user's answer to a memory card.
+enum Confirm {
+    Yes,
+    No,
+    Cancel,
+    Gone,
+    NoTty,
+}
+
+/// How the first-launch name card ended.
+enum NameOut {
+    Done,
+    /// The user typed a request, not a name (or typed ahead of the card).
+    Request(String),
+    Quit,
 }
 
 fn note(s: &str) -> String {
     format!("{DIM}{s}{R}")
+}
+
+/// The first box's placeholder, to fit in `w` columns: a greeting with the first word
+/// of the user's name (once they gave it on the name card), then the hint.
+fn greeting(name: Option<&str>, w: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    const HINT: &str = "Ask steve: a command, a question or a task";
+    const SHORT: &str = "Ask steve anything";
+    let mut v = vec![];
+    if let Some(n) = name.and_then(|n| n.split_whitespace().next()) {
+        let n: String = n.chars().take(20).collect();
+        v.push(format!("Hi {n}. {HINT}"));
+        v.push(format!("Hi {n}. {SHORT}"));
+    }
+    v.push(HINT.into());
+    v.push(SHORT.into());
+    v.iter()
+        .find(|s| s.width() <= w)
+        .cloned()
+        .unwrap_or_else(|| SHORT.into())
+}
+
+/// Text typed on the name card that is a request, not a name.
+fn looks_like_request(t: &str) -> bool {
+    let t = t.trim();
+    let first = t.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    t.contains('?')
+        || t.split_whitespace().count() > 4
+        || matches!(
+            first.as_str(),
+            "how" | "what" | "why" | "where" | "when" | "which" | "can" | "could" | "show"
+                | "find" | "list" | "fix" | "help" | "is" | "are" | "do" | "does" | "clean"
+                | "delete" | "remove" | "check" | "run" | "make" | "explain"
+        )
 }
 
 /// A line the user typed (or answered), for scrollback: a marker, then bold text
@@ -211,6 +277,9 @@ impl App {
         }
         let mut input = InputBox::new("");
         input.set_placeholder("Ask steve: a command, a question or a task");
+        // Memory loads while the terminal is set up; the habits come from a cache.
+        let mem_task = Some(tokio::task::spawn_blocking(memory::load_atuin));
+        let habits = crate::atuin::habits(&base);
         Ok(App {
             scr,
             sig,
@@ -240,7 +309,201 @@ impl App {
             action: ("none", String::new()),
             notes,
             args,
+            memory: None,
+            mem_task,
+            habits,
+            hello: None,
+            mem_slow: false,
+            mem_in_prompt: false,
         })
+    }
+
+    // ---------- memory ----------
+
+    /// Wait at most `limit` for the memory to load. A load that takes longer goes on;
+    /// the next call waits again.
+    async fn load_memory(&mut self, limit: Duration) -> bool {
+        if self.memory.is_some() {
+            return true;
+        }
+        let Some(t) = self.mem_task.as_mut() else {
+            return false;
+        };
+        let limit = if self.mem_slow { limit.min(Duration::from_millis(40)) } else { limit };
+        match tokio::time::timeout(limit, t).await {
+            Ok(r) => {
+                self.mem_task = None;
+                let m = r.unwrap_or_default();
+                self.memory_notice(m.on);
+                if m.on {
+                    let _ = std::fs::remove_file(state::base_dir().join("memory-slow"));
+                }
+                self.memory = Some(m);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// One dim notice when memory is off (Atuin installed but its KV store failed);
+    /// shown once, until memory works again.
+    fn memory_notice(&mut self, on: bool) {
+        let marker = state::base_dir().join("memory-off-noticed");
+        if on {
+            let _ = std::fs::remove_file(marker);
+        } else if crate::atuin::exe().is_some() && !marker.exists() {
+            let _ = std::fs::write(&marker, "");
+            self.notes.push(note(
+                "memory is off: Atuin's KV store did not answer (steve works without it)",
+            ));
+        }
+    }
+
+    fn about(&self) -> crate::prompt::About {
+        let m = self.memory.clone().unwrap_or_default();
+        crate::prompt::About {
+            memory: m.prompt(memory::PROMPT_CAP),
+            habits: self.habits.clone(),
+            // The remember rules go with the tools, whether or not the memory has
+            // loaded yet; only a memory known to be off drops them.
+            memory_on: match &self.memory {
+                Some(m) => m.on,
+                None => crate::atuin::exe().is_some(),
+            },
+        }
+    }
+
+    /// Change the memory on a blocking thread (each change is an `atuin kv` call).
+    async fn with_memory<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce(&mut Memory, &mut memory::Atuin) -> T + Send + 'static,
+    ) -> T {
+        self.load_memory(Duration::from_secs(3)).await;
+        let mut m = self.memory.clone().unwrap_or_default();
+        let (m, r) = tokio::task::spawn_blocking(move || {
+            let r = f(&mut m, &mut memory::Atuin);
+            (m, r)
+        })
+        .await
+        .expect("memory task");
+        self.memory = Some(m);
+        r
+    }
+
+    /// The first launch: ask what to call the user, before the request box. A local
+    /// card, no model call. Enter saves, Esc skips (and steve does not ask again),
+    /// Ctrl-C or a hangup leaves steve (and asks again next time). Keys typed ahead of
+    /// the card, or a request typed into it, are the user's request, not a name.
+    async fn ask_name(&mut self) -> NameOut {
+        // Typed before the card showed: that is the request; ask the name next time.
+        let mut ahead = false;
+        while let Ok(ev) = self.scr.keys.rx.try_recv() {
+            match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    ahead = true;
+                    if let Act::Submit(t) = self.input.key(k)
+                        && !t.trim().is_empty()
+                    {
+                        self.input.clear();
+                        return NameOut::Request(t.trim().to_string());
+                    }
+                }
+                Event::Paste(p) => {
+                    ahead = true;
+                    self.input.paste(&p);
+                }
+                _ => {}
+            }
+        }
+        if ahead {
+            return NameOut::Done;
+        }
+        let mut ib = InputBox::new("your name");
+        let ch = Chrome {
+            title: "steve".into(),
+            sub: String::new(),
+            hint: "Enter saves · Esc skips".into(),
+            border: Style::new().fg(Color::Magenta),
+        };
+        let hi = format!("  {MAG}{BOLD}Hi, I'm steve.{R} What should I call you?");
+        let shown = Instant::now();
+        let answer = loop {
+            self.scr.draw(std::slice::from_ref(&hi), Some((&ib, &ch)), &[]);
+            tokio::select! {
+                ev = self.scr.keys.rx.recv() => match ev {
+                    Some(Event::Key(k)) if k.kind == KeyEventKind::Release => {}
+                    Some(Event::Key(k)) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) => return NameOut::Quit,
+                    // Still typing from before the card: the request box gets it.
+                    Some(Event::Key(k)) if ib.text().is_empty() && shown.elapsed() < Duration::from_millis(300) => {
+                        if let Act::Submit(t) = self.input.key(k)
+                            && !t.trim().is_empty()
+                        {
+                            self.input.clear();
+                            return NameOut::Request(t.trim().to_string());
+                        }
+                        return NameOut::Done;
+                    }
+                    Some(Event::Key(k)) => match ib.key(k) {
+                        Act::Submit(t) if !t.trim().is_empty() => break Some(t),
+                        Act::Cancel => break None,
+                        _ => {}
+                    },
+                    Some(Event::Paste(p)) => ib.paste(&p),
+                    Some(Event::Resize(..)) => { let _ = self.scr.resized(); }
+                    None => return NameOut::Quit,
+                    _ => {}
+                },
+                _ = self.sig.winch.recv() => { let _ = self.scr.resized(); }
+                _ = self.sig.term.recv() => return NameOut::Quit,
+                _ = self.sig.hup.recv() => return NameOut::Quit,
+                _ = self.sig.int.recv() => {}
+            }
+        };
+        match answer {
+            Some(t) if looks_like_request(&t) => NameOut::Request(t.trim().to_string()),
+            Some(name) => {
+                let r = self
+                    .with_memory(move |m, s| m.set_name(s, &name))
+                    .await;
+                match r {
+                    Ok(n) => self.hello = Some(n),
+                    Err(e) => self.notes.push(note(&format!("steve: {e}"))),
+                }
+                NameOut::Done
+            }
+            None => {
+                self.with_memory(|m, s| m.skip_name(s)).await;
+                NameOut::Done
+            }
+        }
+    }
+
+    /// /memory: what steve remembers.
+    async fn show_memory(&mut self) {
+        self.load_memory(Duration::from_secs(3)).await;
+        let m = self.memory.clone().unwrap_or_default();
+        let mut lines = vec![];
+        if m.on {
+            lines.push(format!("  {BOLD}steve remembers{R} {DIM}· synced through Atuin{R}"));
+        }
+        for l in m.listing() {
+            lines.push(format!("    {DIM}{}{R}", crate::text::message::sanitize(&l)));
+        }
+        if m.on && !m.facts.is_empty() {
+            lines.push(note("  /forget N removes one"));
+        }
+        self.scr.push(Section::Tool, lines);
+    }
+
+    /// /forget N
+    async fn forget_cmd(&mut self, which: &str) {
+        let w = which.to_string();
+        let r = self.with_memory(move |m, s| m.forget(s, &w)).await;
+        let line = match r {
+            Ok(t) => note(&format!("  ✓ forgot: {}", one_line(&t))),
+            Err(e) => format!("  {YEL}{}{R}", one_line(&e)),
+        };
+        self.scr.push(Section::Tool, vec![line]);
     }
 
     // ---------- backend ----------
@@ -258,9 +521,14 @@ impl App {
         }
         let home = state::agent_home(self.kind.name());
         state::private_dir(&home);
+        self.mem_in_prompt = self.memory.is_some();
         let o = SessionOpts {
             cwd: self.cwd.clone(),
-            system: crate::prompt::system(&self.cwd.to_string_lossy(), self.kind == Kind::Claude),
+            system: crate::prompt::system(
+                &self.cwd.to_string_lossy(),
+                self.kind == Kind::Claude,
+                &self.about(),
+            ),
             resume: resume.clone(),
             model: self.model.clone(),
             effort: self.cfg.effort(self.kind),
@@ -336,6 +604,42 @@ impl App {
     // ---------- main loop ----------
 
     pub async fn run(&mut self) -> i32 {
+        // Memory goes into the system prompt when it loads in time (a few ms with
+        // Atuin on a local disk); otherwise the first message carries it, so a slow
+        // Atuin never delays the agent. Until this Mac has seen a name (or a skip),
+        // steve waits up to 3 s (Atuin's own timeout): the name card must come before
+        // the box.
+        // A wait that timed out within the last day (Atuin hung) is not repeated.
+        let known = state::base_dir().join("name-known");
+        let slow = state::base_dir().join("memory-slow");
+        self.mem_slow = std::fs::metadata(&slow)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(24 * 3600)));
+        let wait = if known.exists() || self.mem_slow { 40 } else { 3000 };
+        let t0 = Instant::now();
+        let loaded = self.load_memory(Duration::from_millis(wait)).await;
+        let off = !self.memory.as_ref().is_some_and(|m| m.on);
+        if wait >= 3000 && (!loaded || off && t0.elapsed() > Duration::from_secs(1)) {
+            self.mem_slow = true;
+            let _ = std::fs::write(&slow, "");
+        }
+        if self.scr.tty
+            && self.args.request.is_none()
+            && self.memory.as_ref().is_some_and(Memory::should_ask_name)
+        {
+            match self.ask_name().await {
+                NameOut::Quit => return self.finish().await,
+                NameOut::Request(t) => self.args.request = Some(t),
+                NameOut::Done => {}
+            }
+        }
+        if self
+            .memory
+            .as_ref()
+            .is_some_and(|m| m.name.is_some() || m.skipped)
+        {
+            let _ = std::fs::write(&known, "");
+        }
         self.start_backend(None);
         if !self.scr.tty {
             return self.run_plain().await;
@@ -368,7 +672,7 @@ impl App {
                     first = false;
                 }
                 BoxOut::Send(text) => {
-                    if self.slash(&text) {
+                    if self.slash(&text).await {
                         continue;
                     }
                     if self.send(text, first).await {
@@ -381,8 +685,8 @@ impl App {
         self.finish().await
     }
 
-    /// /agent NAME, /model NAME. True when the text was one of these.
-    fn slash(&mut self, text: &str) -> bool {
+    /// /agent NAME, /model NAME, /memory, /forget N. True when the text was one of these.
+    async fn slash(&mut self, text: &str) -> bool {
         let t = text.trim();
         let (cmd, arg) = t
             .split_once(' ')
@@ -403,6 +707,18 @@ impl App {
             "/model" if !arg.is_empty() => {
                 let k = self.kind;
                 self.switch(k, Some(arg.to_string()));
+                true
+            }
+            "/memory" if arg.is_empty() => {
+                self.show_memory().await;
+                true
+            }
+            "/forget" if !arg.is_empty() => {
+                self.forget_cmd(arg).await;
+                true
+            }
+            "/forget" => {
+                self.notes.push(note("usage: /forget N (the number /memory shows)"));
                 true
             }
             _ => false,
@@ -453,8 +769,22 @@ impl App {
     /// The message to the agent (the shell context leads a conversation's first one),
     /// then the turn.
     async fn deliver(&mut self, text: &str) -> bool {
+        // The agent started before the memory loaded: the memory leads this message.
+        // Enter waits for it at most 250 ms; a later load goes with the next message.
+        let mut mem = String::new();
+        if !self.mem_in_prompt {
+            let wait = Duration::from_millis(if self.sent_first { 0 } else { 250 });
+            if self.load_memory(wait).await {
+                self.mem_in_prompt = true;
+                mem = self.about().memory;
+            }
+        }
         let msg = if self.sent_first {
-            text.to_string()
+            if mem.is_empty() {
+                text.to_string()
+            } else {
+                format!("{mem}\n{text}")
+            }
         } else {
             if self.ctx.is_none() {
                 let c = match self.context.take() {
@@ -467,7 +797,11 @@ impl App {
                 };
                 self.ctx = Some(c);
             }
-            crate::prompt::first_message(self.ctx.as_deref().unwrap_or(""), text)
+            let mut ctx = self.ctx.clone().unwrap_or_default();
+            if !mem.is_empty() {
+                ctx = format!("{mem}\n{ctx}");
+            }
+            crate::prompt::first_message(&ctx, text)
         };
         let Some(h) = &self.handle else {
             self.flush_notes();
@@ -497,12 +831,13 @@ impl App {
         } else {
             "Enter send · empty Enter or Esc leaves".into()
         };
-        self.input.set_placeholder(if first {
-            "Ask steve: a command, a question or a task"
-        } else {
-            "Reply, or press Enter to go back to the shell"
-        });
         loop {
+            let ph = if first {
+                greeting(self.hello.as_deref(), (size().0 as usize).saturating_sub(8))
+            } else {
+                "Reply, or press Enter to go back to the shell".into()
+            };
+            self.input.set_placeholder(&ph);
             let ch = self.chrome(&hint);
             self.scr.draw(&[], Some((&self.input, &ch)), &[]);
             tokio::select! {
@@ -740,8 +1075,14 @@ impl App {
         };
         match name {
             "run" => {
-                self.tool_run(s("command").trim().to_string(), s("why"))
+                self.tool_run(s("command").trim().to_string(), s("why"), s("slow"))
                     .await
+            }
+            "remember" => self.tool_remember(&s("fact"), &s("kind")).await,
+            "forget" => self.tool_forget(&s("fact")).await,
+            "history_search" => {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                (self.tool_history(&s("query"), limit).await, Flow::Go)
             }
             "suggest_command" => {
                 self.tool_suggest(s("command").trim().to_string(), s("explanation"))
@@ -752,13 +1093,186 @@ impl App {
         }
     }
 
-    /// Run a command in a block, with the agent's note (`why`) on the line above it.
-    async fn exec(&mut self, cmd: &str, why: &str, read_only: bool, whole: bool) -> (String, bool) {
-        self.note_above(why);
+    /// The agent's remember: the user confirms each fact first (Enter saves), so text
+    /// the agent read in command output or files cannot plant a lasting note.
+    async fn tool_remember(&mut self, fact: &str, kind: &str) -> (ToolReply, Flow) {
+        let name = kind == "name";
+        let checked = if name {
+            memory::check_name(fact)
+        } else {
+            memory::check_fact(fact)
+        };
+        let t = match checked {
+            Ok(t) => t,
+            Err(e) => return (ToolReply::err(e), Flow::Go),
+        };
+        self.load_memory(Duration::from_secs(3)).await;
+        if !self.memory.as_ref().is_some_and(|m| m.on) {
+            return (
+                ToolReply::err("Memory is off: Atuin is missing or its KV store did not answer."),
+                Flow::Go,
+            );
+        }
+        let shown = if name { format!("name: {t}") } else { t.clone() };
+        match self.confirm_memory("remember?", &shown, "Enter saves · Esc drops").await {
+            Confirm::Yes => {}
+            Confirm::No => return (ToolReply::ok("The user chose not to save it. Do not save it again in other words."), Flow::Go),
+            Confirm::Cancel => return (ToolReply::ok("The user pressed Ctrl-C. Nothing was saved. Stop and wait for the user."), Flow::Interrupt),
+            Confirm::Gone => return (ToolReply::ok("Cancelled; nothing was saved."), Flow::Go),
+            Confirm::NoTty => return (ToolReply::ok("There is no terminal to confirm with the user, so nothing was saved."), Flow::Go),
+        }
+        let r = self
+            .with_memory(move |m, s| {
+                if name {
+                    m.set_name(s, &t).map(|n| format!("name: {n}"))
+                } else {
+                    m.remember(s, &t)
+                        .map(|i| format!("{i}. {}", m.facts[i - 1].text))
+                }
+            })
+            .await;
+        match r {
+            Ok(saved) => {
+                self.scr.push(
+                    Section::Tool,
+                    vec![note(&format!("  ✓ remembered: {}", one_line(&saved)))],
+                );
+                (
+                    ToolReply::ok(format!("Saved ({saved}). The user can list it with /memory.")),
+                    Flow::Go,
+                )
+            }
+            Err(e) => (ToolReply::err(e), Flow::Go),
+        }
+    }
+
+    /// The agent's forget, confirmed by the user like remember.
+    async fn tool_forget(&mut self, which: &str) -> (ToolReply, Flow) {
+        self.load_memory(Duration::from_secs(3)).await;
+        let m = self.memory.clone().unwrap_or_default();
+        let t = match m.preview_forget(which) {
+            Ok(t) => t,
+            Err(e) => return (ToolReply::err(e), Flow::Go),
+        };
+        match self.confirm_memory("forget?", &t, "Enter forgets · Esc keeps").await {
+            Confirm::Yes => {}
+            Confirm::No => return (ToolReply::ok("The user chose to keep it."), Flow::Go),
+            Confirm::Cancel => return (ToolReply::ok("The user pressed Ctrl-C. Nothing was forgotten. Stop and wait for the user."), Flow::Interrupt),
+            Confirm::Gone => return (ToolReply::ok("Cancelled; nothing was forgotten."), Flow::Go),
+            Confirm::NoTty => return (ToolReply::ok("There is no terminal to confirm with the user, so nothing was forgotten."), Flow::Go),
+        }
+        let w = which.to_string();
+        let r = self
+            .with_memory(move |m, s| m.forget(s, &w).map(|t| (t, m.listing())))
+            .await;
+        match r {
+            Ok((t, list)) => {
+                self.scr.push(
+                    Section::Tool,
+                    vec![note(&format!("  ✓ forgot: {}", one_line(&t)))],
+                );
+                (
+                    ToolReply::ok(format!(
+                        "Forgot: {t}. What is left, renumbered:\n{}",
+                        list.join("\n")
+                    )),
+                    Flow::Go,
+                )
+            }
+            Err(e) => (ToolReply::err(e), Flow::Go),
+        }
+    }
+
+    /// A one-key card for a change to memory: Enter (or y) yes, Esc (or n) no. Keys
+    /// typed before it settles never answer it.
+    async fn confirm_memory(&mut self, head: &str, text: &str, foot: &str) -> Confirm {
+        if !self.scr.tty {
+            return Confirm::NoTty;
+        }
+        self.scr.keys.drain();
+        let mut settle = Settle::new(self.typed_at);
+        let text = crate::text::message::sanitize(text);
+        let card = |foot: &str| {
+            let w = card_width(Some(size().0));
+            boxed(BoxSpec {
+                head: &format!("{MAG}{BOLD}{head}{R}"),
+                right: "",
+                rows: wrap(&text, w - 4, true),
+                foot,
+                foot_right: "",
+                w,
+                st: &CARD,
+            })
+        };
+        let done = |mark: &str| {
+            let w = card_width(Some(size().0));
+            vec![format!("  {mark}{R} {DIM}{}{R}", crate::text::block::trunc(&one_line(&text), w as i64 - 4).s)]
+        };
+        loop {
+            self.scr.draw(&card(&format!("{DIM}{foot}{R}")), None, &[]);
+            let k = tokio::select! {
+                ev = self.scr.keys.rx.recv() => match ev {
+                    Some(Event::Key(k)) if k.kind != KeyEventKind::Release => k,
+                    Some(Event::Resize(..)) => { let _ = self.scr.resized(); continue }
+                    None => return Confirm::Cancel,
+                    _ => continue,
+                },
+                _ = self.sig.winch.recv() => { let _ = self.scr.resized(); continue }
+                _ = self.sig.term.recv() => return Confirm::Cancel,
+                _ = self.sig.hup.recv() => return Confirm::Cancel,
+                _ = gone(&mut self.waiting) => return Confirm::Gone,
+            };
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            let what = if head.starts_with("forget") { "kept" } else { "not saved" };
+            if ctrl && k.code == KeyCode::Char('c') {
+                self.scr.push(Section::Tool, done(&format!("{RED}✗{R}{DIM} {what}:")));
+                return Confirm::Cancel;
+            }
+            if !settle.ok() {
+                self.swallow(k, settle.busy, None);
+                continue;
+            }
+            match k.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => return Confirm::Yes,
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.scr.push(Section::Tool, done(&format!("{RED}✗{R}{DIM} {what}:")));
+                    return Confirm::No;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn tool_history(&mut self, query: &str, limit: usize) -> ToolReply {
+        self.scr.push(
+            Section::Tool,
+            vec![note(&format!("  · history search {}", one_line(query)))],
+        );
+        let q = query.to_string();
+        match tokio::task::spawn_blocking(move || crate::atuin::search(&q, limit)).await {
+            Ok(Ok(s)) => ToolReply::ok(s),
+            Ok(Err(e)) => ToolReply::err(e),
+            Err(_) => ToolReply::err("history search failed."),
+        }
+    }
+
+    /// Run a command in a block, with the agent's note (`why`, and `slow` when the
+    /// agent expects it to take a while) on the line above it.
+    async fn exec(
+        &mut self,
+        cmd: &str,
+        why: &str,
+        slow: &str,
+        read_only: bool,
+        whole: bool,
+    ) -> (String, bool) {
+        self.note_above(&note_text(why, slow));
         let o = RunOpts {
             read_only,
             whole,
             timeout: self.cfg.timeout,
+            cwd: self.cwd.clone(),
+            intent: why.to_string(),
         };
         match run::run(&mut self.scr, &mut self.sig, cmd, o).await {
             Outcome::Done(s) => (s, false),
@@ -784,18 +1298,18 @@ impl App {
         }
     }
 
-    async fn tool_run(&mut self, cmd: String, why: String) -> (ToolReply, Flow) {
+    async fn tool_run(&mut self, cmd: String, why: String, slow: String) -> (ToolReply, Flow) {
         if cmd.is_empty() {
             return (ToolReply::err("Empty command."), Flow::Go);
         }
         let v = classify(&cmd);
         if v.ok() || self.auto {
-            let (out, quit) = self.exec(&cmd, &why, v.ok(), !v.ok()).await;
+            let (out, quit) = self.exec(&cmd, &why, &slow, v.ok(), !v.ok()).await;
             return (ToolReply::ok(out), if quit { Flow::Quit } else { Flow::Go });
         }
         let reason = ask_reason(&v);
         if !self.scr.tty {
-            self.note_above(&why);
+            self.note_above(&note_text(&why, &slow));
             self.scr.push(
                 Section::Tool,
                 vec![
@@ -810,8 +1324,8 @@ impl App {
                 Flow::Go,
             );
         }
-        let d = self.approve(&cmd, &why, &reason).await;
-        self.decided(&cmd, &why, d, "").await
+        let d = self.approve(&cmd, &note_text(&why, &slow), &reason).await;
+        self.decided(&cmd, &why, &slow, d, "").await
     }
 
     /// Carry out what the user decided in the approval box. `lead` starts the reply
@@ -821,6 +1335,7 @@ impl App {
         &mut self,
         cmd: &str,
         why: &str,
+        slow: &str,
         d: Decision,
         lead: &str,
     ) -> (ToolReply, Flow) {
@@ -849,7 +1364,7 @@ impl App {
                 } else {
                     String::new()
                 };
-                let (out, quit) = self.exec(&c, why, false, true).await;
+                let (out, quit) = self.exec(&c, why, slow, false, true).await;
                 (
                     ToolReply::ok(format!("{lead}{prefix}{out}")),
                     if quit { Flow::Quit } else { Flow::Go },
@@ -1157,14 +1672,14 @@ impl App {
                             let card = record(self, "run");
                             self.scr.push(Section::Tool, card);
                             // The card above already explains it: no note line.
-                            let (out, quit) = self.exec(&cmd, "", ro, false).await;
+                            let (out, quit) = self.exec(&cmd, "", "", ro, false).await;
                             return (
                                 ToolReply::ok(format!("{lead}{out}")),
                                 if quit { Flow::Quit } else { Flow::Go },
                             );
                         }
                         let d = self.approve(&cmd, &expl, &reason).await;
-                        return self.decided(&cmd, &expl, d, lead).await;
+                        return self.decided(&cmd, &expl, "", d, lead).await;
                     }
                     Act::Submit(t) => {
                         let card = record(self, "not run");
@@ -1508,6 +2023,9 @@ impl App {
         if self.own_run_dir {
             let _ = std::fs::remove_dir_all(&self.run_dir);
         }
+        // Atuin history records still being written (a command that just ended).
+        let wait = Duration::from_millis(if self.mem_slow { 200 } else { 1000 });
+        let _ = tokio::task::spawn_blocking(move || crate::atuin::flush(wait)).await;
         if let Some(d) = &self.extra_dir {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -1602,7 +2120,7 @@ pub fn short_model(m: &str) -> String {
 
 #[cfg(test)]
 mod short_model_tests {
-    use super::short_model;
+    use super::{greeting, looks_like_request, short_model};
 
     #[test]
     fn names() {
@@ -1612,5 +2130,26 @@ mod short_model_tests {
         assert_eq!(short_model("sonnet"), "sonnet");
         assert_eq!(short_model("gpt-6-luna"), "gpt-6-luna");
         assert_eq!(short_model("claude-opus-4-5-20251101"), "claude-opus-4-5-20251101");
+    }
+
+    #[test]
+    fn greeting_fits() {
+        let full = "Hi Chase. Ask steve: a command, a question or a task";
+        assert_eq!(greeting(Some("Chase"), 80), full);
+        assert_eq!(greeting(Some("Chase"), 42), "Hi Chase. Ask steve anything");
+        assert_eq!(greeting(None, 42), "Ask steve: a command, a question or a task");
+        assert_eq!(greeting(None, 30), "Ask steve anything");
+        let g = greeting(Some("Alexandria Ocasio-Cortez the Third of Many"), 80);
+        assert_eq!(g, "Hi Alexandria. Ask steve: a command, a question or a task");
+    }
+
+    #[test]
+    fn requests_are_not_names() {
+        for t in ["how do I flush dns", "flush dns?", "find big files in downloads now", "Show disk"] {
+            assert!(looks_like_request(t), "{t}");
+        }
+        for t in ["Chase", "Sam", "Mary Ann", "Dr. Who"] {
+            assert!(!looks_like_request(t), "{t}");
+        }
     }
 }

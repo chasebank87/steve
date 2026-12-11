@@ -44,7 +44,7 @@ where
                 .stderr(Stdio::piped())
                 .process_group(0)
                 .kill_on_drop(true);
-            let mut child = match cmd.spawn() {
+            let mut child = match crate::atuin::spawn_async(&mut cmd) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = ev_tx.send(Ev::TurnEnd {

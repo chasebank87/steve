@@ -205,8 +205,8 @@ fn title_of(tc: &Value) -> String {
 
 pub fn start(kind: Kind, o: SessionOpts) -> Result<Handle, String> {
     let (exe, args, env, work) = launch(kind, &o)?;
-    let mut child = Command::new(&exe)
-        .args(&args)
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args)
         .env_clear()
         .envs(env)
         .current_dir(&work)
@@ -214,8 +214,8 @@ pub fn start(kind: Kind, o: SessionOpts) -> Result<Handle, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = crate::atuin::spawn_async(&mut cmd)
         .map_err(|e| format!("cannot start {}: {e}", kind.binary()))?;
     let group = super::Group::new(child.id());
     let mut stdin = child.stdin.take().unwrap();

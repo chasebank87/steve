@@ -4,6 +4,7 @@
 
 Uses STEVE_MODEL=haiku unless set. Prints rendered screens; exits non-zero on failure.
 """
+import json
 import os
 import sys
 import time
@@ -20,6 +21,28 @@ PROMPT = r"(?m)^%( |$)"
 
 def q(s):
     return "'" + s.replace("'", "'\\''") + "'"
+
+
+def fake_atuin(name="default", kv=None):
+    """A fake atuin (fake_atuin.py) in its own folder; returns (STEVE_ATUIN path, dir).
+    `kv` seeds the store; by default the user's name is known, so no name card shows."""
+    d = os.path.join(TMP, "atuin-" + name)
+    os.makedirs(d, exist_ok=True)
+    for f in ("kv.json", "log.jsonl"):
+        if os.path.exists(os.path.join(d, f)):
+            os.remove(os.path.join(d, f))
+    with open(os.path.join(d, "kv.json"), "w") as f:
+        json.dump({"steve.name": "Sam"} if kv is None else kv, f)
+    exe = os.path.join(d, "atuin")
+    with open(exe, "w") as f:
+        f.write(f"#!/bin/sh\nFAKE_ATUIN_DIR={q(d)} exec /usr/bin/python3 -I {q(os.path.join(REPO, 'tests/e2e/fake_atuin.py'))} \"$@\"\n")
+    os.chmod(exe, 0o755)
+    return exe, d
+
+
+def atuin_log(d):
+    p = os.path.join(d, "log.jsonl")
+    return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
 
 
 def shell(cols=100, rows=30, extra_env=None, agent=None):
@@ -39,6 +62,9 @@ cd {q(TMP)}
         "STEVE_MODEL": os.environ.get("STEVE_MODEL", "haiku"),
         "TERM": "xterm-256color",
     }
+    if "STEVE_ATUIN" not in (extra_env or {}):
+        # Never the user's real Atuin: commands steve runs would land in their history.
+        env["STEVE_ATUIN"] = fake_atuin()[0]
     if agent:
         env["STEVE_AGENT"] = agent
         if "STEVE_MODEL" not in os.environ:

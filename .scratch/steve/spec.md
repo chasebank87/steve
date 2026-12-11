@@ -14,7 +14,10 @@ in live boxes and talks in short messages. It is a Rust port of the TypeScript
 zsh widget (steve.plugin.zsh)
   └─ steve --zle --result F --context F --state DIR      (the TUI, one process)
        ├─ ui/          ratatui Viewport::Inline + insert_before into scrollback
-       ├─ tools        run · suggest_command · ask_user  (executed in the TUI)
+       ├─ tools        run · suggest_command · ask_user · remember · forget ·
+       │               history_search  (executed in the TUI)
+       ├─ atuin        history records, KV memory, habits, history search
+       ├─ stall        what a quiet command is reading (lsof, File Provider xattr)
        ├─ readonly     classifier: which commands run without asking
        ├─ text/        block.rs (command boxes) · message.rs (agent markdown)
        ├─ relay        unix socket server, token auth, ToolCall → UI → reply
@@ -40,6 +43,9 @@ zsh widget (steve.plugin.zsh)
 | `mcp_server.rs` | `steve mcp` |
 | `agent/*.rs` | backends; `Agent` trait: spawn(opts) → handle (send, interrupt, close) + event stream |
 | `context.rs` | recent commands from the plugin, last output from `atuin mcp` |
+| `atuin.rs` | the atuin binary (STEVE_ATUIN), history start/end on a thread, `history_search`, habits cache, secret filters, the spawn lock |
+| `memory.rs` | memory in Atuin KV (namespace `steve`): keys, caps, secret filter, prompt section, /memory listing |
+| `stall.rs` | lsof parsing and picking, path shortening, File Provider detection, the sampler thread |
 | `state.rs` | per-shell state dir: last session for ↑, result file, GC of dead shells |
 | `config.rs` | `~/.config/steve/config.toml`, env (STEVE_AGENT, STEVE_MODEL, STEVE_EFFORT, STEVE_TIMEOUT) |
 | `run.rs` | child commands: tty handoff, live box / append-only stream, Ctrl-C, grace |
@@ -79,5 +85,5 @@ zsh widget (steve.plugin.zsh)
 
 ## Out of scope for v0.1
 
-- Atuin output capture markers and `atuin history start` for steve-run commands.
+- Atuin output capture markers.
 - codex app-server (token deltas); codex shows whole messages.

@@ -39,15 +39,14 @@ pub async fn atuin_output(id: &str) -> Option<String> {
     if !valid_id(id) {
         return None;
     }
-    let exe = crate::agent::which("atuin")?;
-    let mut child = Command::new(exe)
-        .arg("mcp")
+    let exe = crate::atuin::exe()?;
+    let mut c = Command::new(exe);
+    c.arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    let mut child = crate::atuin::spawn_async(&mut c).ok()?;
     let mut stdin = child.stdin.take()?;
     let msgs = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"steve","version":"1"}}}),
