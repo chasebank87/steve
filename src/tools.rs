@@ -1,6 +1,7 @@
 //! steve's own tools (run, suggest_command, ask_user, remember, forget,
-//! history_search): their schemas, and the MCP JSON-RPC handling shared by the claude
-//! control channel and `steve mcp`. Every backend reaches the same list.
+//! history_search, history_stats, history_output, edit_file, write_file): their schemas, and the MCP
+//! JSON-RPC handling shared by the claude control channel and `steve mcp`. Every
+//! backend reaches the same list.
 
 use serde_json::{Value, json};
 use std::future::Future;
@@ -10,14 +11,21 @@ pub const SERVER: &str = "steve";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// steve's tool names. Allowlists elsewhere (claude's --allowedTools) are built from it.
-pub const NAMES: [&str; 6] = [
+pub const NAMES: [&str; 10] = [
     "run",
     "suggest_command",
     "ask_user",
     "remember",
     "forget",
     "history_search",
+    "history_stats",
+    "history_output",
+    "edit_file",
+    "write_file",
 ];
+
+/// Said in suggest_command's description and in the system prompt.
+pub const CHECK_FIRST: &str = "Before naming an installed package, version, service or network interface, confirm it with a quick read-only run.";
 
 /// A tool call on its way to the TUI, with the channel for its answer.
 pub struct ToolCall {
@@ -72,7 +80,7 @@ pub fn tool_list() -> Value {
     json!({"tools": [
         {
             "name": "suggest_command",
-            "description": "Offer the user ONE zsh command line for a 'how do I…' request. The user sees it in a card and can put it on their shell prompt (Tab), run it now (Enter) or reply. The result tells you what they did. Use this instead of writing the command in prose.",
+            "description": format!("Offer the user ONE zsh command line for a 'how do I…' request. The user sees it in a card and can put it on their shell prompt (Tab), run it now (Enter) or reply. The result tells you what they did. Use this instead of writing the command in prose. {CHECK_FIRST}"),
             "inputSchema": {"type": "object", "properties": {
                 "command": {"type": "string", "description": "The command line, ready to run in zsh on macOS."},
                 "explanation": {"type": "string", "description": "One short sentence: what it does, and any risk."}
@@ -116,11 +124,61 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "history_search",
-            "description": "Search the user's shell history (Atuin) for past commands, for questions like how did I do X last time. Returns up to 20 matching commands with time, exit status, duration and folder. Read-only.",
+            "description": "Search the user's shell history (Atuin) for past commands: how did I do X last time, what did I run on a date, how often. Returns matching commands with local time, history id, exit status, duration, folder and author (the user's name, or an agent such as steve). Secrets in commands are replaced (user:***@, -p***, TOKEN=***, [hidden]); a command that may hold one elsewhere shows only its first word. Lists at most 50 rows: for how many, use history_stats with the same filters. Read-only.",
             "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "Words the command contains, e.g. ffmpeg or docker compose."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "How many results. Default 20."}
-            }, "required": ["query"], "additionalProperties": false}
+                "query": {"type": "string", "description": "Words the command contains, e.g. ffmpeg or docker compose. May be empty when order is oldest or after/before is set."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "How many results. Default 20."},
+                "order": {"type": "string", "enum": ["newest", "oldest"], "description": "newest (default): the most recent matches. oldest: the first matches ever recorded."},
+                "after": {"type": "string", "description": "Only commands after this date or time, e.g. 2026-12-01, yesterday, \"3 days ago\". Local time."},
+                "before": {"type": "string", "description": "Only commands before this date or time."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Skip this many matches, to page through more."},
+                "filter_mode": {"type": "string", "enum": ["global", "host", "session", "directory", "workspace"], "description": "global (default): every Mac the history syncs from; host: this Mac only."},
+                "authors": {"type": "array", "items": {"type": "string"}, "description": "Only these authors: $all-user (commands the user typed), $all-agent (agent-run), or names such as steve. Default: everyone."},
+                "all_runs": {"type": "boolean", "description": "List every run of a command, not one line per distinct command. Default on with order oldest, after, before, only_failed or exit; use it for counts."},
+                "only_failed": {"type": "boolean", "description": "Only commands that exited non-zero."},
+                "exit": {"type": "integer", "description": "Only commands with this exit status."}
+            }, "additionalProperties": false}
+        },
+        {
+            "name": "history_stats",
+            "description": "How far back the user's shell history (Atuin) goes and how many commands it holds. With no arguments: the oldest and newest command times for every host, for this Mac, and for commands the user typed (no agents), plus the total. With any filter (query, after, before, authors, only_failed, exit, filter_mode): counts every matching run, with no row limit, and says how many failed and how many the user typed versus agents. Use it for how far back and for every how many / how often question; history_search lists at most 50 rows and cannot count. Read-only; shows no commands.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "Count only commands containing these words, e.g. git push."},
+                "after": {"type": "string", "description": "Only runs after this date or time, e.g. 2026-12-01, yesterday. Local time."},
+                "before": {"type": "string", "description": "Only runs before this date or time."},
+                "filter_mode": {"type": "string", "enum": ["global", "host", "session", "directory", "workspace"], "description": "global (default): every Mac the history syncs from; host: this Mac only."},
+                "authors": {"type": "array", "items": {"type": "string"}, "description": "Only these authors: $all-user, $all-agent or names. Default: everyone, counted separately for the user and agents."},
+                "only_failed": {"type": "boolean", "description": "Only runs that exited non-zero."},
+                "exit": {"type": "integer", "description": "Only runs with this exit status."}
+            }, "additionalProperties": false}
+        },
+        {
+            "name": "history_output",
+            "description": "The output Atuin captured for one past command, by the history id that history_search shows. Lines that look like secrets are hidden. Read-only.",
+            "inputSchema": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "The history id from history_search."}
+            }, "required": ["id"], "additionalProperties": false}
+        },
+        {
+            "name": "edit_file",
+            "description": "Change a text file by exact find-and-replace. Read the file first. Each old must match the file's text exactly once (whitespace and indentation included); edits apply in order. The user sees a diff and approves it (nothing is changed until they do); they can refuse with a reason. Secret files (.env, ~/.ssh, ~/.aws, keys and other credentials), binary files and files over 1 MB are refused. Use this, never sed -i, a redirect or tee, to change a file.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "The file: absolute, ~/…, or relative to the current directory."},
+                "edits": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
+                    "old": {"type": "string", "description": "The exact text to replace, with enough surrounding lines to match once."},
+                    "new": {"type": "string", "description": "The text that replaces it."}
+                }, "required": ["old", "new"], "additionalProperties": false}},
+                "why": {"type": "string", "description": "Shown above the diff: what the change does, present tense, 4-10 words, no trailing period."}
+            }, "required": ["path", "edits", "why"], "additionalProperties": false}
+        },
+        {
+            "name": "write_file",
+            "description": "Create a new text file, or replace a whole file when edit_file would change most of it (read it first). The user sees a diff and approves it; nothing is written until they do. The folder must exist. Secret files, binary files and files over 1 MB are refused. Use this, never > , >> or tee, to write a file.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "The file: absolute, ~/…, or relative to the current directory."},
+                "content": {"type": "string", "description": "The whole new contents."},
+                "why": {"type": "string", "description": "Shown above the diff: what the file is for, present tense, 4-10 words, no trailing period."}
+            }, "required": ["path", "content", "why"], "additionalProperties": false}
         }
     ]})
 }
@@ -276,6 +334,8 @@ mod tests {
         assert!(is_steve_tool("steve-ask_user"));
         assert!(is_steve_tool("mcp__steve__remember"));
         assert!(is_steve_tool("steve_history_search"));
+        assert!(is_steve_tool("mcp__steve__edit_file"));
+        assert!(is_steve_tool("steve-write_file"));
         assert!(!is_steve_tool("run"));
         assert!(!is_steve_tool("mcp__other__run"));
     }

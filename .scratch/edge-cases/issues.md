@@ -436,3 +436,168 @@ without duplicates: python3 72, cd 67, git 27 … (pour missing); with --include
 - 'cat hangs with echo off' and 'typeahead lost during read-only run': merged into item 11 (same root cause: Stdio::inherit for read-only runs, run.rs ~427-433).
 
 ## Comments
+
+- 2026-12-11 (v0.1.5, part 1 of 3: privacy, history tooling, prompt rules,
+  classifier, setup under load).
+  - Plan 1 / issue 1, done. claude no longer gets Atuin's MCP server (no
+    `--mcp-config`); the atuin tools are in `--disallowedTools` as well. All agents use
+    steve's `history_search`, plus the new `history_stats` and `history_output`
+    (masked with `atuin::mask_output`). Tests: `agent::claude::tests::no_raw_atuin_tools`
+    and regress r28 (seeded `sk-ant-…`, `psql postgres://u:pw@…`, `mysql -p…`; none
+    reaches any user message or tool result).
+  - Plan 2 / issue 2, done. `readonly::SECRET_DOTFILES` drives the classifier regex and
+    `agent::claude::secret_reads()` (`~/.x`, `~/.x/**`, `**/.x`, `**/.x/**` for each
+    name), plus `~/.config/gh/**`, `**/*credentials*`, keys and certificates, and shell
+    history files (`readonly::HISTORY_FILES`). cursor uses the same list. Test:
+    `every_secret_file_is_denied_to_read`.
+  - Plan 3 / issue 3, done in `context::render`: private commands are replaced, a
+    private last command's output is left out, and output lines that name a secret are
+    hidden. Long key-like runs are replaced with `[hidden]`; UUID paths stay. This also
+    hides full git SHAs in the context output, which is the price of catching hex keys.
+    Test: `context::tests::secrets_never_reach_the_agent`, regress r28.
+  - Plan 4, done: a "What you see" line and "Never repeat a secret you come across".
+    Test: `prompt::tests::rules_snapshot`.
+  - Plan 5 / issue 4, done. `history_search` takes order, after, before, offset,
+    filter_mode, authors, all_runs, only_failed and exit. It uses `--style ndjson`,
+    sorts by time (atuin prints `--reverse` results newest first), shows local time,
+    history id and author, and says "[more matches exist…]" when the limit is full.
+    An empty query is allowed with oldest or dates. `history_stats` gives oldest and
+    newest times (every host, this Mac, user-typed) and the totals from `atuin stats`.
+    Tests: `atuin::tests::search_args`, `search_rendering`, `timestamps`, `totals`;
+    regress r29 ("how far back").
+  - Plan 6, done: one prompt line on the history tools, scope and authors.
+  - Plan 7 / issue 20, done: `--include-duplicates` in the habits count; a failed
+    refresh leaves a claim that expires in an hour. Tests: `habits_count_every_run`,
+    `habits_retry_soon_after_a_failure`.
+  - Plan 13 / issue 7, done: the prompt rules (`--help` first, never recommend an
+    unverified command and quote the error, 2>/dev/null only for known noise, no
+    `echo $?`, grep/diff/cmp exit 1, asking commands in their own run, a rewrite counts
+    as a retry, say what you checked). Classifier: `<tool> --help` runs at once for any
+    listed tool, and `<sub> --help|-h` for git, brew and atuin; `atuin stats` and
+    `atuin --version` run at once. Deviation: `atuin search` and `atuin history
+    list/last` still ask, with the reason "shows history unmasked; history_search hides
+    secrets", because auto-running them would undo plan 1; the history tools cover what
+    the agent improvised before. Reading `~/.zsh_history`, `~/.bash_history` or Atuin's
+    `history.db` now asks too. Tests: `tests/readonly.rs` `edge_case_review`,
+    `rules_snapshot`.
+  - Plan 14 / issue 12, done: the routing line no longer opens with a classification
+    phrase; state questions are answered by running read-only commands;
+    `tools::CHECK_FIRST` is in the prompt and in suggest_command's description. Test:
+    `rules_snapshot`. A manual Haiku spot check is left for the release check.
+  - Plan 15 / issue 16, done: one prompt line about ↑ resume, /memory, /forget N,
+    /agent, Ctrl-T, /model, /setup and Tab/Enter on cards; when the memory has not
+    loaded by the first send, the first message says the notes are still loading
+    (`prompt::MEMORY_LOADING`). Test: `rules_snapshot`.
+  - Plan 17 / issue 17, done: a bare `{}` is a word (so `find … -exec du -h {} +` says
+    "find with an action"); the suggestion card says "asks before running: …" (part 2's
+    item 16 decides when Enter runs a card directly; until then a first-turn card can
+    say this and still run on Enter); neutral reasons "brew/tmutil/diskutil/launchctl
+    <verb> is not on the read-only list"; `brew services [list|info]` and `tmutil
+    currentphase` run at once.
+  - Plan 18 / issue 13, done: `git reflog [show|list|exists]` with log's options (not
+    expire/delete/drop/write), `git worktree list [--porcelain|-v|-z]`, `git stash
+    list`.
+  - Setup under load (reported after v0.1.4), done: 8 s limit, a seconds counter on the
+    progress line, and an existence fallback (credentials file or keychain item via
+    `security find-generic-password -s` without `-w`/`-g`; `STEVE_SECURITY`) that shows
+    "probably logged in". Keychain services confirmed on this Mac: `Claude
+    Code-credentials`, `cursor-access-token`. Tests: `tests/setup.rs`
+    `slow_check_falls_back_to_existence`, regress r30 (r22 now expects the 8 s cut-off).
+  - Left for parts 2 and 3: plan 8 (`log` builtin), 9 (pipeline status), 10 (Ctrl-C at
+    sudo), 11 (stdin of read-only runs), 12 (Esc after a tool reply), 16 (first-turn
+    direct run), 19 (Esc on a card), 20 (ask_user skip), 21 (name card), 22 (memory
+    partial load).
+- 2026-12-11 (v0.1.5, part 2 of 3: run results, cards and wording).
+  - Plan 8 / issue 5, done in run.rs rather than only in the classifier: every command
+    runs after `run::PRELUDE`, which starts with `disable log`, so `log show` is
+    /usr/bin/log. The classifier runs `log show` / `/usr/bin/log show` at once only with
+    `--last` or `--start` ("log show without --last reads the whole log"); other verbs
+    say "log <verb> is not on the read-only list". The prompt says to use a short
+    `--last` and a `--predicate`. Tests: `run::tests::log_is_the_program_not_the_builtin`,
+    `tests/readonly.rs` `edge_case_review`, regress r31.
+  - Plan 9 / issue 8, done: the prelude turns on pipefail and sets a ZERR trap that
+    writes "<status> <pipestatus>" for each failing part (at most 16) to a private
+    status file (`STEVE_RUN_STATUS`, O_EXCL, mode 600). `run::judge` treats an earlier
+    stage stopped by SIGPIPE (141) as success, adds "pipeline statuses: 1 0" to a failed
+    run, and "an earlier part failed: exit 1" to a run that exited 0; the box then shows
+    `⚠ exit 0 · a part failed`. The prelude is on the command's own line, so zsh's
+    error line numbers are unchanged. Side effect: zsh now stays the command's parent
+    (no exec of the last command), so a command that catches Ctrl-C may still end as
+    "stopped by SIGINT". Tests: `run::tests::pipelines_and_chains_report_failed_parts`,
+    `judging_parts`, `tests/block.rs` `footer_failures`, regress r31.
+  - Plan 10 / issue 9, done: `run::status_line` adds "the user pressed Ctrl-C to stop
+    it: do not run or suggest this command again unless they ask" whenever a Ctrl-C
+    came during the run, whatever the exit status. The prompt repeats it. Tests:
+    `run::tests::ctrl_c_is_reported_even_when_the_command_exits_1`, regress r32 (a
+    command that traps INT and exits 1).
+  - Plan 11 / issue 10, done with one change: read-only runs get /dev/null as stdin.
+    The terminal goes to a non-canonical, no-echo mode with ISIG on (`run::typeahead`),
+    so Ctrl-C still stops the command and typed keys wait in the queue;
+    `Screen::reacquire(true)` reads them into `Screen::typeahead`, and
+    `App::take_typeahead` puts letters, Backspace and pastes into the reply box (never
+    Enter, Esc or Tab, so they cannot answer a card). The key reader itself stays paused
+    while the box redraws, as before. Deviation: the default limit for read-only runs
+    is 300 s (`run::READ_ONLY_LIMIT`), not 120 s, because `du` or `find` over a large
+    home folder can take longer than two minutes and the stall footer already shows
+    what a slow scan reads; `STEVE_TIMEOUT` overrides it. Tests: regress r33 (`cat`
+    ends at once; "hello there" typed during a 2.5 s read-only run is in the reply box).
+  - Plan 12 / issue 6, done: the turn keeps the last finished run (or suggestion run)
+    until the agent says or does something after it. An Esc, Ctrl-C or approval
+    Ctrl-C in that window carries "(Before you were stopped, `cmd` had already
+    finished. Its result: …)" (at most about 2,000 characters) into the next message.
+    The optional 300 ms interrupt delay was skipped. Tests:
+    `ui::app::short_model_tests::a_finished_run_is_carried`, regress r34.
+  - Plan 16 / issue 11, done the strict way: Enter on a suggestion runs it directly
+    only when it is read-only; everything else gets the approval box (the card says
+    "Enter asks to run it"). A wider danger regex was not used, because a list of
+    mutating commands is never complete. `App::turns` is gone. The README's sudo
+    example now shows "Enter asks to run it". This ends the part 1 interim mismatch.
+    Tests: regress r35 (a first-turn `touch` card asks, a read-only `ls` card runs), r6.
+  - Plan 19 / issue 14, done: Esc on a card pushes it to scrollback with a "dismissed"
+    footer before steve leaves; Tab still erases it in place. Test: regress r35.
+  - Plan 20 / issue 15, done: the skip reply is `app::SKIPPED` ("Do not ask it again
+    in any form, in prose or with ask_user; say in one line that nothing was changed,
+    and stop."), and the options stay in scrollback, dimmed, under "→ skipped". Tests:
+    `skipping_a_question_ends_it`, regress r36.
+  - Plan 21 / issue 18, done: `looks_like_request` also takes who, whoami, whats,
+    what's, tell, give, get, open, search, set, install and update as a first word.
+    Test: `requests_are_not_names` ("who am i" is a request; "Getty", "Opal", "Dr. Who"
+    stay names).
+  - Plan 22 / issue 19, done: `memory::load` reads every key in parallel (scoped
+    threads, for Atuin and test stores alike) and retries a failed get once. A listed
+    `name` that still fails sets `Memory::name_unread`: the name card is not shown and
+    `/memory` says "name: saved, but Atuin did not answer in time". Test:
+    `a_failed_get_is_retried_and_a_lost_name_is_not_asked_again`.
+  - Plan 7 / issue 20 (habits) was done in part 1; nothing more here.
+  - Wording: the prompt now says that commands run with pipefail, that a Ctrl-C
+    result means do not retry, that run-at-once commands get no input and stop after
+    5 minutes, and that Enter on a card runs only read-only commands directly. Test:
+    `prompt::tests::rules_snapshot`.
+- 2026-12-11, v0.1.5 review fixes (after part 3). A review of parts 1 to 3 reopened
+  issues 1 to 4:
+  - Issues 1-3: steve has one list of secret places now: `readonly::SECRET_DOTFILES`,
+    `SECRET_PLACES` and `SECRET_NAMES`, read through `readonly::secret_place`. That list
+    covers the agent CLIs' login files (`~/.codex/auth.json`, `~/.pi/agent/auth.json`,
+    `~/.gemini`, `~/.claude.json`, `~/.claude/.credentials.json`), `~/.config/op`, and
+    credential file names without the dot (`netrc` in a dotfiles folder). The
+    classifier, claude's and cursor's Read deny list and the edit refusals all use it.
+    The classifier also follows links and linked folders, expands globs (so
+    `~/.config/g?/hosts.yml` asks), and walks the folders of a recursive grep or rg to
+    a bound. Tests: `logins_links_and_globs` in `tests/readonly.rs`,
+    `every_secret_file_is_denied_to_read`.
+  - History privacy: commands now show with only their secrets replaced
+    (`postgres://app:***@`, `-p***`, `TOKEN=***`, `[hidden]`). A command that might
+    still hold one elsewhere shows only its first word. A search lists a command only
+    when its visible text explains the match, which stops the agent guessing a hidden
+    part one character at a time. `history_output` answers only for ids the agent was
+    shown, never for a private command. Tests: `secrets_are_cut_out_of_commands`,
+    `a_match_on_a_hidden_part_is_not_shown`, and regress r28 (extended).
+  - Issue 4: `history_stats` with a query, dates, authors or an exit status counts
+    every matching run, with no row limit, and gives failed, user and agent counts.
+    Real atuin exits 1 when nothing matches, and steve now reports that as 0 matches,
+    not a failure. WARN lines are no longer taken as the error, history calls run one
+    at a time, and a database pool timeout is retried. `atuin stats`' "distinct"
+    figure is left out when it exceeds the total. fake_atuin now exits 1 on no match.
+    Tests: `count_arguments`, `no_matches_and_log_lines`, and regress r44.
+  - Card hint: below 56 columns the card says "Tab: prompt · Enter: ask" (or "run"),
+    and its hint says "Esc dismisses".

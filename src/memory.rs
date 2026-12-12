@@ -32,6 +32,9 @@ pub struct Memory {
     pub on: bool,
     pub name: Option<String>,
     pub skipped: bool,
+    /// A name is stored but could not be read (Atuin did not answer twice): do not ask
+    /// for it again, which would overwrite it.
+    pub name_unread: bool,
     /// Oldest first.
     pub facts: Vec<Fact>,
 }
@@ -76,36 +79,39 @@ impl Store for Atuin {
     }
 }
 
-/// Load everything. The values are read in parallel (one `atuin kv get` each).
+/// Load everything from Atuin's KV store.
 pub fn load_atuin() -> Memory {
     if atuin::exe().is_none() {
         return Memory::default();
     }
-    let Some(keys) = Atuin.list() else {
-        return Memory::default();
-    };
-    let handles: Vec<_> = keys
-        .into_iter()
-        .filter(|k| k == "name" || k == "name.skipped" || k.starts_with("fact."))
-        .map(|k| std::thread::spawn(move || (Atuin.get(&k), k)))
-        .collect();
-    let pairs: Vec<(String, String)> = handles
-        .into_iter()
-        .filter_map(|h| h.join().ok())
-        .filter_map(|(v, k)| v.map(|v| (k, v)))
-        .collect();
-    from_pairs(pairs)
+    load(&Atuin)
 }
 
-pub fn load(store: &impl Store) -> Memory {
+/// Load everything. The values are read in parallel (one `atuin kv get` each), and a
+/// get that fails is tried once more.
+pub fn load(store: &(impl Store + Sync)) -> Memory {
     let Some(keys) = store.list() else {
         return Memory::default();
     };
-    from_pairs(
-        keys.into_iter()
-            .filter_map(|k| store.get(&k).map(|v| (k, v)))
+    let keys: Vec<String> = keys
+        .into_iter()
+        .filter(|k| k == "name" || k == "name.skipped" || k.starts_with("fact."))
+        .collect();
+    let got: Vec<(String, Option<String>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = keys
+            .iter()
+            .map(|k| sc.spawn(move || (k.clone(), store.get(k).or_else(|| store.get(k)))))
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let name_unread = got.iter().any(|(k, v)| k == "name" && v.is_none());
+    let mut m = from_pairs(
+        got.into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
             .collect(),
-    )
+    );
+    m.name_unread = name_unread;
+    m
 }
 
 fn from_pairs(pairs: Vec<(String, String)>) -> Memory {
@@ -315,6 +321,7 @@ impl Memory {
             return Err("Atuin could not store it.".into());
         }
         self.name = Some(n.clone());
+        self.name_unread = false;
         Ok(n)
     }
 
@@ -326,7 +333,7 @@ impl Memory {
 
     /// Ask the name on this launch: memory works, nothing is stored, never skipped.
     pub fn should_ask_name(&self) -> bool {
-        self.on && self.name.is_none() && !self.skipped
+        self.on && self.name.is_none() && !self.skipped && !self.name_unread
     }
 
     /// The memory section of the system prompt, at most `cap` characters: the name,
@@ -367,6 +374,9 @@ impl Memory {
         let mut v = vec![];
         match &self.name {
             Some(n) => v.push(format!("name: {n}")),
+            None if self.name_unread => {
+                v.push("name: saved, but Atuin did not answer in time".into())
+            }
             None => v.push("name: not set".into()),
         }
         if self.facts.is_empty() {
@@ -527,5 +537,53 @@ pub mod tests {
         assert!(m.forget(&mut s, "name").is_ok());
         assert!(load(&s).name.is_none());
         assert!(!load(&s).should_ask_name(), "forgetting the name does not ask again");
+    }
+
+    /// A store whose `get` fails for some keys: always, or only the first time.
+    struct Flaky {
+        map: Map,
+        dead: Vec<&'static str>,
+        once: Vec<&'static str>,
+        tried: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Store for Flaky {
+        fn list(&self) -> Option<Vec<String>> {
+            self.map.list()
+        }
+        fn get(&self, key: &str) -> Option<String> {
+            let mut t = self.tried.lock().unwrap();
+            let first = !t.iter().any(|k| k == key);
+            t.push(key.to_string());
+            if self.dead.contains(&key) || (first && self.once.contains(&key)) {
+                return None;
+            }
+            self.map.get(key)
+        }
+        fn set(&mut self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn delete(&mut self, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_failed_get_is_retried_and_a_lost_name_is_not_asked_again() {
+        let mut map = Map::default();
+        map.0.insert("name".into(), "Sam".into());
+        map.0.insert("fact.0000000001-a".into(), "Prefers trash".into());
+        // The name's get fails twice: it is stored, so the name card must not ask.
+        let f = Flaky { map, dead: vec!["name"], once: vec!["fact.0000000001-a"], tried: Default::default() };
+        let m = load(&f);
+        assert!(m.on && m.name.is_none() && m.name_unread);
+        assert!(!m.should_ask_name());
+        assert_eq!(m.listing()[0], "name: saved, but Atuin did not answer in time");
+        // The fact's first get failed; the retry got it.
+        assert_eq!(m.facts.len(), 1);
+        assert_eq!(f.tried.lock().unwrap().iter().filter(|k| *k == "name").count(), 2);
+        // Without a stored name the card still asks.
+        let m = load(&Map::default());
+        assert!(m.should_ask_name() && !m.name_unread);
     }
 }

@@ -54,7 +54,7 @@ fn row_note(f: &Found, configured: Option<&str>) -> String {
         }
         Some(Login::No) => format!("{DIM}run: {}{exp}{R}", f.login_cmd()),
         Some(Login::Unknown(why)) => format!("{DIM}{}{exp}{R}", one_line(why)),
-        Some(Login::Yes) => {
+        Some(Login::Yes | Login::Probably(_)) => {
             let c = setup::curated(f.kind);
             let m = match configured {
                 Some(id) => c
@@ -73,21 +73,28 @@ fn row_note(f: &Found, configured: Option<&str>) -> String {
             } else {
                 format!(" · {}", m.note)
             };
-            format!("{}{DIM}{note}{exp}{R}", m.label)
+            let slow = if matches!(f.login, Some(Login::Probably(_))) {
+                " · slow check"
+            } else {
+                ""
+            };
+            format!("{}{DIM}{note}{slow}{exp}{R}", m.label)
         }
     }
 }
 
 fn agent_rows(found: &[Found], cur: usize, configured: &dyn Fn(Kind) -> Option<String>, inner: usize) -> Vec<String> {
     let mut rows = vec![];
+    let w = found.iter().map(|f| f.status().len()).max().unwrap_or(0).max(15);
     for (i, f) in found.iter().enumerate() {
         let here = i == cur;
         let ptr = if here { format!("{MAG}❯{R} ") } else { "  ".into() };
         let (mark, status) = match &f.login {
-            None => (format!("{DIM}–{R}"), format!("{DIM}{:<15}{R}", f.status())),
-            Some(Login::Yes) => (format!("{GRN}●{R}"), format!("{:<15}", f.status())),
-            Some(Login::No) => (format!("{YEL}○{R}"), format!("{YEL}{:<15}{R}", f.status())),
-            Some(Login::Unknown(_)) => (format!("{YEL}?{R}"), format!("{YEL}{:<15}{R}", f.status())),
+            None => (format!("{DIM}–{R}"), format!("{DIM}{:<w$}{R}", f.status())),
+            Some(Login::Yes) => (format!("{GRN}●{R}"), format!("{:<w$}", f.status())),
+            Some(Login::Probably(_)) => (format!("{GRN}●{R}"), format!("{YEL}{:<w$}{R}", f.status())),
+            Some(Login::No) => (format!("{YEL}○{R}"), format!("{YEL}{:<w$}{R}", f.status())),
+            Some(Login::Unknown(_)) => (format!("{YEL}?{R}"), format!("{YEL}{:<w$}{R}", f.status())),
         };
         let name = if !f.installed() {
             format!("{DIM}{:<9}{R}", f.kind.name())
@@ -174,7 +181,7 @@ impl App {
             Pick::Quit => return quit(),
         };
         let f = found[i].clone();
-        // 3. Its model: the CLI's listing (at most 3 s), with the curated ones.
+        // 3. Its model: the CLI's listing (at most setup::LIMIT), with the curated ones.
         let configured = self.configured_model(f.kind);
         let (k, c) = (f.kind, configured.clone());
         let mut mt = tokio::spawn(async move { setup::models(k, c).await });
@@ -247,7 +254,14 @@ impl App {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             let n = (t0.elapsed().as_millis() / 100) as usize % SPIN.len();
-            let line = format!("  {DIM}{} {what}{R}", SPIN[n]);
+            // A slow check (a busy Mac) shows its seconds, so it does not look frozen.
+            let secs = t0.elapsed().as_secs();
+            let slow = if secs >= 2 {
+                format!(" {secs}s · waiting up to {} s", setup::LIMIT.as_secs())
+            } else {
+                String::new()
+            };
+            let line = format!("  {DIM}{} {what}{slow}{R}", SPIN[n]);
             // Short checks never flash a line.
             if t0.elapsed() > Duration::from_millis(150) {
                 self.scr.draw(std::slice::from_ref(&line), None, &[]);

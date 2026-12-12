@@ -288,3 +288,135 @@ fn case_counts_match_the_typescript_suite() {
     assert_eq!(SAFE.len(), 88);
     assert_eq!(UNSAFE.len(), 172);
 }
+
+fn reason(c: &str) -> String {
+    match classify(c) {
+        Verdict::Ask(r) => r,
+        Verdict::Ok => String::new(),
+    }
+}
+
+/// Cases from the v0.1.5 edge-case review (.scratch/edge-cases/issues.md).
+#[test]
+fn edge_case_review() {
+    for c in [
+        // read-only git queries
+        "git reflog",
+        "git reflog show --since='1 day ago' -n 20",
+        "git reflog --oneline -5 HEAD",
+        "git worktree list",
+        "git worktree list --porcelain",
+        "git worktree list -v",
+        "git stash list",
+        "git stash list --oneline",
+        // tmutil and brew services
+        "tmutil currentphase; tmutil latestbackup",
+        "brew services list",
+        "brew services",
+        "brew services info postgresql@16",
+        // usage text only
+        "atuin search --help",
+        "atuin history --help",
+        "atuin --help",
+        "atuin search -h",
+        "git log --help",
+        "brew install --help",
+        "brew --help",
+        "tmutil --help",
+        "launchctl --help",
+        "atuin stats",
+        "atuin --version",
+        // a bare {} is a word
+        "find . -name '*.log' -print0 {}",
+        // log is /usr/bin/log (steve disables zsh's builtin), bounded in time
+        "log show --last 1m",
+        "/usr/bin/log show --last 1m --predicate 'eventMessage contains \"panic\"'",
+        "log show --start '2026-12-10 09:00:00' --style compact",
+    ] {
+        assert_eq!(classify(c), Verdict::Ok, "{c}");
+    }
+    for (c, why) in [
+        ("git reflog expire --all", "git reflog expire"),
+        ("git reflog delete HEAD@{1}", ""),
+        ("git worktree add ../x", "git worktree changes worktrees"),
+        ("git worktree list --porcelain extra", "git worktree list with arguments"),
+        ("git stash", "git stash changes the working tree"),
+        ("git stash pop", "git stash changes the working tree"),
+        ("git log -p --help", ""),
+        ("brew services start postgresql@16", "brew services start changes services"),
+        ("brew install duti", "brew install is not on the read-only list"),
+        ("tmutil startbackup", "tmutil startbackup is not on the read-only list"),
+        ("launchctl unload x.plist", "launchctl unload is not on the read-only list"),
+        ("diskutil eraseDisk APFS x disk9", "diskutil eraseDisk is not on the read-only list"),
+        ("atuin history prune", "atuin history prune asks first"),
+        ("atuin search --delete foo", "atuin search can delete history"),
+        ("atuin search -i", "atuin search can delete history"),
+        ("atuin search --reverse --limit 1", "atuin search shows history unmasked; history_search hides secrets"),
+        ("atuin history list", "atuin history shows history unmasked; history_search hides secrets"),
+        ("atuin kv get name", "atuin kv asks first"),
+        ("defaults write --help", ""),
+        ("find . -exec du -h {} +", "find with an action"),
+        ("find . -type f -exec sed -i '' s/a/b/ {} +", "find with an action"),
+        ("cat ~/.zsh_history", "may read secrets"),
+        ("grep psql ~/.bash_history", "may read secrets"),
+        ("head ~/.local/share/atuin/history.db", "may read secrets"),
+        ("log show", "log show without --last reads the whole log"),
+        ("/usr/bin/log show --predicate 'process == \"kernel\"'", "log show without --last reads the whole log"),
+        ("log stream", "log stream is not on the read-only list"),
+        ("log erase --all", "log erase is not on the read-only list"),
+    ] {
+        let r = reason(c);
+        assert!(!r.is_empty(), "should ask: {c}");
+        if !why.is_empty() {
+            assert_eq!(r, why, "{c}");
+        }
+    }
+}
+
+/// The agent CLIs' login files, credential files without their dot, globs and links
+/// that lead to secrets: each asks (review of v0.1.5).
+#[test]
+fn logins_links_and_globs() {
+    use steve::readonly::classify_in;
+    for c in [
+        "cat ~/.codex/auth.json",
+        "cat ~/.pi/agent/auth.json",
+        "cat ~/.gemini/oauth_creds.json",
+        "grep -r . ~/.codex",
+        "cat ~/.claude.json",
+        "cat ~/.claude/.credentials.json",
+        "cat ~/dotfiles/netrc",
+        "cat ~/.config/op/config",
+        "head ~/src/auth.json",
+    ] {
+        assert!(!classify(c).ok(), "{c}");
+    }
+    let d = std::env::temp_dir().join(format!("steve-ro-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for sub in ["dotfiles", "x/.ssh", "fake/.config/gh", "plain"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+    }
+    std::fs::write(d.join("dotfiles/netrc"), "machine example.com login a password b\n").unwrap();
+    std::fs::write(d.join("x/.ssh/config"), "Host x\n").unwrap();
+    std::fs::write(d.join("fake/.config/gh/hosts.yml"), "github.com:\n").unwrap();
+    std::fs::write(d.join("plain/readme.txt"), "hello\n").unwrap();
+    std::os::unix::fs::symlink(d.join("dotfiles/netrc"), d.join("notes.txt")).unwrap();
+    std::os::unix::fs::symlink(d.join("x/.ssh"), d.join("lnk")).unwrap();
+    let cwd = d.to_string_lossy().to_string();
+    for c in [
+        "cat notes.txt",
+        "wc -c notes.txt && head -c 20 notes.txt | tr a-z A-Z",
+        "cat lnk/config",
+        "cat dotfiles/n*",
+        "head fake/.config/g?/hosts.yml",
+        "grep -r . dotfiles",
+        "grep -rn machine .",
+        "rg machine",
+    ] {
+        assert!(!classify_in(c, &cwd).ok(), "{c}");
+    }
+    for c in ["cat plain/readme.txt", "cat plain/*.txt", "grep -r hello plain", "wc -c notes.txt"] {
+        assert_eq!(classify_in(c, &cwd), Verdict::Ok, "{c}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

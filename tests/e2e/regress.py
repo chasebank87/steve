@@ -45,6 +45,8 @@ def fake(name, turns, kv=None):
         "STEVE_AGENT": "claude",
         # Only the fake CLIs: no looking in /opt/homebrew/bin or ~/.local/bin.
         "STEVE_STRICT_PATH": "1",
+        # Never the user's keychain (setup's fallback when a login check is slow).
+        "STEVE_SECURITY": "off",
     }
     env["STEVE_ATUIN"], env["FAKE_ATUIN_DIR"] = S.fake_atuin(name, kv)
     return env, log, work
@@ -643,7 +645,8 @@ def r18_atuin_history():
     assert not any("api-token" in " ".join(c["argv"]) for c in calls)
     res = [e for e in events(log) if e.get("event") == "tool" and e["name"] == "history_search"][0]["result"]
     print(res)
-    assert "ffmpeg -i in.mov" in res and "(private command, not shown)" in res and "ghp_" not in res
+    # The secret-holding entry does not explain an "ffmpeg" match, so it is left out.
+    assert "ffmpeg -i in.mov" in res and "ghp_" not in res and "GITHUB_TOKEN" not in res
 
 
 def r19_slow_or_missing_atuin():
@@ -830,7 +833,7 @@ def fresh_dir(name):
 
 def setup_env(name, kv=None, config=None, agy_hangs=False, agy_forks=False):
     """A first launch with fake CLIs: claude logged in, codex logged out, agy (when
-    asked) hanging past the 3 s check; cursor, pi, opencode and muse not installed.
+    asked) hanging past the 8 s check; cursor, pi, opencode and muse not installed.
     HOME, the config folder and the state folder are fresh and steve's own."""
     env, log, work = fake("setup-" + name, [[{"text": "ok."}]], kv={"steve.name": "Sam"} if kv is None else kv)
     env.pop("STEVE_AGENT")
@@ -877,7 +880,7 @@ def config_of(env):
 def r22_setup_first_launch():
     """No config file: steve checks the agents, then the setup cards pick an agent and a
     model; config.toml gets both, and the next launch goes straight to the box. A check
-    that hangs (agy) is cut off at 3 s and shows as unknown."""
+    that hangs (agy) is cut off at 8 s and shows as unknown."""
     if os.path.exists(os.path.join(TMP, "agy-first.pids")):
         os.remove(os.path.join(TMP, "agy-first.pids"))
     env, log = setup_env("first", agy_hangs=True)
@@ -895,7 +898,7 @@ def r22_setup_first_launch():
         took = [l for l in open(dbg, errors="replace") if l.startswith("setup: checked")][0]
         print(took.strip())
         ms = int(took.split("checked in ")[1].split("ms")[0])
-        assert 2900 <= ms <= 3600, "the hung check is cut off at 3 s"
+        assert 7900 <= ms <= 9000, "the hung check is cut off at 8 s"
         t.pump(0.4)
         t.dump(f"agent card ({cols} cols)")
         L = "\n".join(t.lines())
@@ -1168,6 +1171,757 @@ def r27_setup_cancel_and_stray_keys():
         os.kill(p, 9)
 
 
+def _seed_history(d, hist, outputs=None):
+    with open(os.path.join(d, "history.json"), "w") as f:
+        json.dump(hist, f)
+    with open(os.path.join(d, "output.json"), "w") as f:
+        json.dump(outputs or {}, f)
+
+
+SEEDED = [
+    {"id": "01h1", "timestamp": "2024-03-05T12:00:00Z", "exit": 0, "command": "ls -la ~/first", "author": "me"},
+    {"id": "01h2", "timestamp": "2025-06-01T08:00:00Z", "exit": 0, "command": "export X=sk-ant-api03-FAKEFAKEFAKEFAKE1234", "author": "me"},
+    {"id": "01h3", "timestamp": "2025-06-02T08:00:00Z", "exit": 0, "command": "psql postgres://u:Pw0rdFake@h/db -c 'select 1'", "author": "me"},
+    {"id": "01h4", "timestamp": "2025-06-03T08:00:00Z", "exit": 1, "command": "mysql -uroot -pXsecretFake prod", "author": "me"},
+    {"id": "01h5", "timestamp": "2026-12-10T08:00:00Z", "exit": 0, "command": "git push", "author": "steve", "agent": True},
+    {"id": "01h6", "timestamp": "2026-12-11T08:00:00Z", "exit": 0, "command": "git push", "author": "steve", "agent": True},
+    {"id": "01h7", "timestamp": "2026-12-11T09:00:00Z", "exit": 0, "command": "git push", "author": "me"},
+]
+LEAKS = ["sk-ant-api03", "Pw0rdFake", "XsecretFake", "-pX", "hunter2", "Hunter2x", "FAKEFAKEFAKEFAKE9999"]
+
+
+def r28_history_privacy():
+    """claude gets no raw Atuin tools; recent commands, the last output, history_search,
+    history_output and history_stats never hand it a secret."""
+    env, log, work = fake("privacy", [[
+        {"tool": "history_search", "args": {"query": "p"}},
+        {"tool": "history_search", "args": {"query": "", "order": "oldest", "limit": 50}},
+        {"tool": "history_output", "args": {"id": "01ab"}},
+        {"tool": "history_output", "args": {"id": "01h3"}},
+        {"tool": "history_output", "args": {"id": "0999"}},
+        {"tool": "history_search", "args": {"query": "u:P"}},
+        {"text": "done."},
+    ]])
+    env["TZ"] = "UTC"
+    _seed_history(env["FAKE_ATUIN_DIR"], SEEDED, {"01ab": "first line\npassword: hunter2\nlast line",
+                                                  "01h3": "short-pw-output", "0999": "never asked for"})
+    t = shell(env, rows=40)
+    # The private commands get their own id: history_output refuses an id that was
+    # ever shown with a private command.
+    for c in ["ATUIN_HISTORY_ID=01a0", "echo deploying with sk-ant-api03-FAKEFAKEFAKEFAKE9999 >/dev/null",
+              ": curl -u admin:Hunter2x https://example.com", "ATUIN_HISTORY_ID=01ab", ": done"]:
+        t.send(c, delay=0.002)
+        t.key("enter", after=0.3)
+    S.open_box(t)
+    S.ask(t, "go")
+    S.turn_done(t, 20)
+    t.pump(0.3)
+    t.dump("after the history lookups")
+    t.key("esc", after=0.4)
+    t.close()
+    ev = events(log)
+    init = [e for e in ev if e.get("event") == "init"][-1]
+    assert "atuin" not in init["allowed"], init["allowed"]
+    assert "mcp__steve__history_stats" in init["allowed"] and "mcp__steve__history_output" in init["allowed"]
+    assert "atuin_history" not in init["system"]
+    first = [e for e in ev if e.get("event") == "user"][0]["text"]
+    print(first)
+    # Secrets are cut out of the recent commands; the rest of each command stays.
+    assert "echo deploying with [hidden]" in first and "curl -u admin:*** https://example.com" in first, first
+    assert "first line" in first and "last line" in first and "[line hidden" in first, first
+    res = {}
+    for e in ev:
+        if e.get("event") == "tool":
+            res.setdefault(e["name"], []).append(e["result"])
+            print(e["name"], e["args"], "->\n" + e["result"])
+    everything = first + "\n".join(r for v in res.values() for r in v)
+    for bad in LEAKS:
+        assert bad not in everything, f"{bad} reached the agent"
+    found = res["history_search"][0]
+    assert "psql postgres://u:***@h/db" in found and "mysql -uroot -p*** prod" in found, found
+    assert "say they exist" in found, found
+    # A private command's output is not shown, nor is output for an id never shown.
+    assert "holds a secret" in res["history_output"][1] and "short-pw" not in res["history_output"][1]
+    assert "search for the command first" in res["history_output"][2]
+    # Guessing at a hidden part finds nothing.
+    assert res["history_search"][2].startswith("No matching commands"), res["history_search"][2]
+    oldest = res["history_search"][1]
+    assert oldest.startswith("The 7 oldest matching commands"), oldest
+    assert oldest.index("ls -la ~/first") < oldest.index("git push"), "printed oldest to newest"
+    assert "by steve (agent)" in oldest and "2024-03-05 12:00" in oldest
+    assert "first line" in res["history_output"][0] and "[line hidden" in res["history_output"][0]
+
+
+def r29_how_far_back():
+    """'how far back?': history_stats gives the oldest date (every host, this Mac,
+    user-typed) and the total; history_search order oldest gives the first command."""
+    env, log, work = fake("farback", [[
+        {"tool": "history_stats", "args": {}},
+        {"tool": "history_search", "args": {"query": "", "order": "oldest", "limit": 1}},
+        {"tool": "history_search", "args": {"query": "git push", "after": "2026-12-01", "authors": ["$all-user"]}},
+        {"text": "Since 2024-03-05."},
+    ]])
+    env["TZ"] = "UTC"
+    _seed_history(env["FAKE_ATUIN_DIR"], SEEDED)
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "how far back does my history go?")
+    S.turn_done(t, 20)
+    t.pump(0.3)
+    t.dump("how far back")
+    L = "\n".join(t.lines())
+    assert "· history stats" in L and "history search (oldest)" in L, L
+    t.key("esc", after=0.4)
+    t.close()
+    res = [e for e in events(log) if e.get("event") == "tool"]
+    for e in res:
+        print(e["name"], e["args"], "->\n" + e["result"])
+    st = res[0]["result"]
+    assert "all commands, every host: oldest 2024-03-05 12:00, newest 2026-12-11 09:00" in st, st
+    assert "typed by the user (no agents), every host: oldest 2024-03-05 12:00, newest 2026-12-11 09:00" in st, st
+    assert "total commands recorded (every host, all authors, every run): 7" in st, st
+    one = res[1]["result"]
+    assert "ls -la ~/first" in one and "[more matches exist" in one, one
+    mine = res[2]["result"]
+    assert mine.count("git push") == 1 and "by me" in mine and "(agent)" not in mine, mine
+    assert "every run is listed" in mine, "a date range counts every run"
+
+
+def r30_setup_slow_check():
+    """A busy Mac: claude's status check does not answer within the limit. steve then
+    checks only that its keychain item exists (never -w or -g) and says it is probably
+    logged in; the progress line shows the seconds."""
+    env, log = setup_env("slow")
+    env["FAKE_CLAUDE_AUTH_SLEEP"] = "30"
+    seclog = os.path.join(TMP, "security-slow.log")
+    if os.path.exists(seclog):
+        os.remove(seclog)
+    sec = os.path.join(TMP, "fake-security")
+    with open(sec, "w") as f:
+        f.write(f"""#!/bin/sh
+echo "$*" >> {S.q(seclog)}
+[ "$1 $2 $3" = "find-generic-password -s Claude Code-credentials" ] && {{ echo 'keychain: "x"'; echo '"acct"<blob>="someone@example.com"'; exit 0; }}
+exit 44
+""")
+    os.chmod(sec, 0o755)
+    env["STEVE_SECURITY"] = sec
+    e = dict(os.environ)
+    e.update(env)
+    t0 = time.time()
+    r = subprocess.run([BIN, "setup", "--check"], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=40)
+    took = time.time() - t0
+    print(f"steve setup --check in {took:.2f} s")
+    print(r.stdout)
+    assert r.returncode == 0, r.stderr
+    row = [l for l in r.stdout.splitlines() if l.startswith("claude")][0]
+    assert " probably " in row and "its login is in the keychain" in row and "slow check" in row, row
+    assert "someone@example.com" not in r.stdout + r.stderr, "the keychain output is dropped"
+    assert 7.5 <= took <= 15, took
+    calls = open(seclog).read().splitlines()
+    assert calls == ["find-generic-password -s Claude Code-credentials"], calls
+    # The card: the slow row is still the default, marked probably, with the seconds shown.
+    t = shell(env, cols=110, rows=30)
+    t.send("?", delay=0)
+    t.wait_for(r"checking agents", 20)
+    t.wait_for(r"checking agents… \d+s · waiting up to 8 s", 8)
+    t.dump("a slow check shows its seconds")
+    t.wait_for(r"Which agent should steve use", 15)
+    t.pump(0.4)
+    t.dump("agent card after a slow check")
+    L = "\n".join(t.lines())
+    assert "❯ ● claude" in L and "probably logged in" in L and "slow check" in L, L
+    t.key("esc", after=0.4)
+    t.key("esc", after=0.4)
+    t.close()
+
+
+def _results(log, name=None):
+    return [e["result"] for e in events(log) if e.get("event") == "tool" and (name is None or e["name"] == name)]
+
+
+def r31_pipeline_status_and_log():
+    """A failing pipeline part fails the run; a failed part of a ; chain is reported
+    (⚠) though the last part succeeded; `log show` is /usr/bin/log, not zsh's builtin."""
+    env, log, work = fake("pipestatus", [[
+        {"tool": "run", "args": {"command": "ls /nonexistent-xyz | head -1", "why": "pipe"}},
+        {"tool": "run", "args": {"command": "ls /nonexistent-xyz; echo chain-done", "why": "chain"}},
+        {"tool": "run", "args": {"command": "log show --last 1s --style compact | head -3", "why": "log"}},
+        {"text": "done."},
+    ]])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "go")
+    S.turn_done(t, 60)
+    t.pump(0.3)
+    t.dump_history(40)
+    t.dump("after the three runs")
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    res = _results(log, "run")
+    for r in res:
+        print(r, "\n--")
+    assert len(res) == 3, res
+    assert "[exit 1," in res[0] and "pipeline statuses: 1 0" in res[0], res[0]
+    assert "chain-done" in res[1] and "[exit 0," in res[1] and "an earlier part failed: exit 1" in res[1], res[1]
+    assert "too many arguments" not in res[2] and "Timestamp" in res[2], res[2]
+    assert "[exit 0," in res[2] and "failed" not in res[2], "head closing the pipe is not a failure: " + res[2]
+    assert "✗ exit 1" in all_, "the failing pipeline shows ✗"
+    assert "⚠ exit 0 · a part failed" in all_, "the chain shows ⚠"
+
+
+def r32_ctrl_c_reported():
+    """A command that catches Ctrl-C and exits 1 (sudo at its password prompt) still
+    tells the agent the user pressed Ctrl-C."""
+    env, log, work = fake("ctrlc-trap", [[
+        {"tool": "run", "args": {"command": "sh -c 'trap \"exit 1\" INT; sleep 20'", "why": "wait"}},
+        {"text": "after."},
+    ]])
+    t = shell(env, rows=30)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"run it\?", 15)
+    t.pump(0.5)
+    t.send("y")
+    t.wait_for(r"sleep 20", 10)
+    t.pump(1.0)
+    t.key("ctrl-c", after=0.2)
+    S.turn_done(t, 20)
+    t.dump("after Ctrl-C")
+    t.key("esc", after=0.4)
+    t.close()
+    r = _results(log, "run")[-1]
+    print(r)
+    # zsh stays the command's parent (the status prelude), so the run may end as
+    # "stopped by SIGINT" or as the trap's exit 1; either way the agent is told.
+    assert ("[exit 1," in r or "[stopped by SIGINT," in r) and "the user pressed Ctrl-C" in r, r
+    assert "do not run or suggest this command again" in r, r
+
+
+def r33_readonly_stdin_and_typeahead():
+    """A read-only command gets no terminal input: `cat` ends at once, and keys typed
+    while a read-only command runs land in the reply box."""
+    env, log, work = fake("typeahead-ro", [[
+        {"tool": "run", "args": {"command": "cat", "why": "stdin"}},
+        {"tool": "run", "args": {"command": "du -sh x", "why": "slow"}},
+        {"sleep": 1.0},
+        {"text": "done."},
+    ]])
+    # A slow, read-only `du` (a fake on PATH).
+    fdu = os.path.join(TMP, "fake-typeahead-ro", "bin", "du")
+    with open(fdu, "w") as f:
+        f.write("#!/bin/sh\nsleep 2.5\necho '12K\tx'\n")
+    os.chmod(fdu, 0o755)
+    t = shell(env, rows=30)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"\$ du -sh x", 20)
+    t.send("hello there", delay=0.03)
+    # The box holds the typed text, so its placeholder is not shown.
+    t.wait_for(r"empty Enter or Esc leaves", 30)
+    t.pump(0.3)
+    t.dump("reply box after typing during a read-only run")
+    lines = "\n".join(t.lines())
+    t.key("esc", after=0.4)
+    t.key("esc", after=0.4)
+    t.close()
+    res = _results(log, "run")
+    print(res)
+    import re as _re
+    m = _re.search(r"\[exit 0, ([0-9.]+)s\]", res[0])
+    assert res[0].startswith("(no output)") and m and float(m.group(1)) < 5, res[0]
+    assert "12K" in res[1], res[1]
+    assert "hello there" in lines, "every typed key reached the reply box"
+
+
+def r34_esc_after_run():
+    """Esc right after a command finished: the next message tells the agent the result."""
+    env, log, work = fake("esc-after-run", [
+        [{"tool": "run", "args": {"command": "echo FINISHED-MARK-123", "why": "mark"}}, {"sleep": 5.0}, {"text": "late."}],
+        [{"text": "ok."}],
+    ])
+    t = shell(env, rows=30)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"✓ exit 0", 15, where="all")
+    t.key("esc", after=0.2)
+    S.turn_done(t, 15)
+    S.ask(t, "what did that show?")
+    S.turn_done(t, 15)
+    t.key("esc", after=0.4)
+    t.close()
+    ev = events(log)
+    assert any(e.get("event") == "interrupt" for e in ev), "the turn was interrupted"
+    users = [e["text"] for e in ev if e.get("event") == "user"]
+    print(users[-1])
+    assert "Before you were stopped, `echo FINISHED-MARK-123` had already finished" in users[-1], users[-1]
+    assert "FINISHED-MARK-123\n[exit 0," in users[-1]
+    assert users[-1].rstrip().endswith("what did that show?")
+
+
+def r35_suggestion_cards():
+    """First turn: Enter on a card that is not read-only shows the approval box; a
+    read-only card runs at once; Esc leaves the card in scrollback."""
+    work = os.path.join(TMP, "fake-cards-work")
+    os.makedirs(work, exist_ok=True)
+    mark = os.path.join(work, "CARDMARK")
+    if os.path.exists(mark):
+        os.remove(mark)
+    env, log, _ = fake("cards", [[{"tool": "suggest_command", "args": {"command": f"touch {S.q(mark)}", "explanation": "makes a mark"}}, {"text": "ok."}]])
+    t = shell(env)
+    S.open_box(t)
+    S.ask(t, "make a mark")
+    t.wait_for(r"suggested command", 10)
+    t.pump(0.5)
+    t.dump("first-turn card that changes something")
+    L = "\n".join(t.lines())
+    assert "Enter asks to run it" in L and "asks before running" in L, L
+    t.key("enter", after=0.8)
+    t.dump("after Enter")
+    assert "run it?" in "\n".join(t.lines()), "Enter shows the approval box"
+    assert not os.path.exists(mark)
+    t.send("n")
+    t.wait_for(r"why not", 5)
+    t.key("enter", after=0.3)
+    S.turn_done(t, 10)
+    assert not os.path.exists(mark)
+    t.key("esc", after=0.4)
+    t.close()
+    # A read-only card: Enter runs it at once.
+    env, log, _ = fake("cards-ro", [[{"tool": "suggest_command", "args": {"command": f"ls {S.q(work)}", "explanation": "lists"}}, {"text": "ok."}]])
+    t = shell(env)
+    S.open_box(t)
+    S.ask(t, "list it")
+    t.wait_for(r"suggested command", 10)
+    t.pump(0.5)
+    assert "Tab puts it on your prompt · Enter runs it" in "\n".join(t.lines())
+    t.key("enter", after=0.3)
+    t.wait_for(r"✓ exit 0", 10, where="all")
+    S.turn_done(t, 10)
+    t.key("esc", after=0.4)
+    t.close()
+    # Esc on a card: the card stays in scrollback, marked dismissed.
+    env, log, _ = fake("cards-esc", [[{"tool": "suggest_command", "args": {"command": "lsof -nP -iTCP:8080 -sTCP:LISTEN", "explanation": "shows what listens on 8080"}}, {"text": "ok."}]])
+    t = shell(env)
+    S.open_box(t)
+    S.ask(t, "what uses port 8080")
+    t.wait_for(r"suggested command", 10)
+    t.pump(0.5)
+    t.key("esc", after=0.8)
+    t.dump("after Esc on the card")
+    t.dump_history(15)
+    all_ = t.text()
+    t.close()
+    assert "lsof -nP -iTCP:8080" in all_ and "dismissed" in all_, "the card is still in scrollback"
+    assert "what uses port 8080" in all_, "the request too"
+    assert _results(log)[-1] == "The user dismissed the suggestion."
+
+
+def r36_ask_user_skip():
+    """Esc on a question: the agent is told not to ask again in any form, and the
+    options stay readable in scrollback."""
+    env, log, work = fake("ask-skip", [[{"tool": "ask_user", "args": {"question": "What should I do with big.bin?", "options": [{"label": "Move it to the Trash", "description": "30 MB"}, {"label": "Keep it"}]}}, {"text": "ok."}]])
+    t = shell(env, rows=30)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"─ question ─", 10)
+    t.pump(0.5)
+    t.key("esc", after=0.3)
+    S.turn_done(t, 10)
+    t.dump("after skipping")
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    r = _results(log, "ask_user")[-1]
+    print(r)
+    assert "Do not ask it again in any form" in r and "nothing was changed" in r, r
+    assert "skipped" in all_ and "Move it to the Trash · Keep it" in all_, all_
+
+
+# ---------- file edits (edit_file / write_file) ----------
+
+def _edit_work(name):
+    d = os.path.join(TMP, "edit-" + name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    return d
+
+
+def _conf(n=40):
+    return "".join(f"port = 8080\n" if i == 5 else f"workers = 4\n" if i == 30 else f"line {i}\n" for i in range(1, n + 1))
+
+
+def _edit_args(path):
+    return {"path": path, "why": "Changing the port and workers", "edits": [
+        {"old": "port = 8080", "new": "port = 9090\nhost = \"0.0.0.0\""},
+        {"old": "workers = 4", "new": "workers = 8"},
+    ]}
+
+
+def _colors(t, pattern):
+    """The foreground colors of the screen rows that match `pattern` (pyte names)."""
+    import re as _re
+    out = []
+    for y in range(t.rows):
+        row = t.scr.buffer[y]
+        txt = "".join(row[x].data for x in range(t.cols))
+        if _re.search(pattern, txt):
+            out.append({row[x].fg for x in range(t.cols) if row[x].data.strip()})
+    return out
+
+
+def r37_edit_approve():
+    """edit_file: a diff with two hunks under the note's hook; y applies it atomically
+    (mode kept), the box stays in scrollback with ✓ applied, Atuin records `edit <path>`."""
+    work = _edit_work("approve")
+    f = os.path.join(work, "app.conf")
+    with open(f, "w") as fh:
+        fh.write(_conf())
+    os.chmod(f, 0o640)
+    env, log, _ = fake("edit-approve", [[{"tool": "edit_file", "args": _edit_args(f)}, {"text": "done."}]])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "use port 9090")
+    t.wait_for(r"apply it\?", 30)
+    t.pump(0.5)
+    t.dump("diff box waiting for approval")
+    L = "\n".join(t.lines())
+    assert "◆ Changing the port and workers" in L and "╰─▶ ╭─ ✎" in L, "note and hook"
+    assert "+3 −2" in L, L
+    assert "@@ -2,7 +2,8 @@" in L and "@@ -27,7 +28,7 @@" in L, L
+    assert "5 - port = 8080" in L and "5 + port = 9090" in L and '6 + host = "0.0.0.0"' in L, L
+    assert "30 - workers = 4" in L and "31 + workers = 8" in L, L
+    # pyte names the 16 colors by value: cd0000 is red, 00cd00 green.
+    assert any({"red", "cd0000"} & c for c in _colors(t, r"5 - port = 8080")), "removed lines are red"
+    assert any({"green", "00cd00"} & c for c in _colors(t, r"5 \+ port = 9090")), "added lines are green"
+    with open(f) as fh:
+        assert fh.read() == _conf(), "nothing is written before the user says yes"
+    t.send("y")
+    S.turn_done(t, 30)
+    t.dump_history(30)
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    with open(f) as fh:
+        got = fh.read()
+    assert "port = 9090\nhost = \"0.0.0.0\"\n" in got and "workers = 8\n" in got, got
+    assert os.stat(f).st_mode & 0o777 == 0o640, oct(os.stat(f).st_mode)
+    assert sorted(os.listdir(work)) == ["app.conf"], os.listdir(work)
+    assert "✓ applied" in all_ and "/undo restores it" in all_, "the record stays in scrollback"
+    r = _results(log, "edit_file")[-1]
+    print(r)
+    assert r.startswith("Applied: ") and "3 lines added, 2 removed" in r, r
+    calls = [c for c in S.atuin_log(env["FAKE_ATUIN_DIR"]) if c.get("argv", [None])[:2] == ["history", "start"]]
+    print(calls)
+    assert any(c["argv"][-1].startswith("edit ") and c["argv"][-1].endswith("app.conf") for c in calls), calls
+
+
+def r38_edit_refuse_reason():
+    """n on a diff: the reason goes back to the agent, the file is unchanged, the box is
+    marked ✗ not applied."""
+    work = _edit_work("refuse")
+    f = os.path.join(work, "app.conf")
+    with open(f, "w") as fh:
+        fh.write(_conf())
+    env, log, _ = fake("edit-refuse", [[{"tool": "edit_file", "args": _edit_args(f)}, {"text": "ok."}]])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "use port 9090")
+    t.wait_for(r"apply it\?", 30)
+    t.pump(0.5)
+    t.send("n")
+    t.wait_for(r"why not", 5)
+    t.send("keep 8080 for now", delay=0.01)
+    t.key("enter", after=0.3)
+    S.turn_done(t, 30)
+    t.dump_history(30)
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    with open(f) as fh:
+        assert fh.read() == _conf()
+    r = _results(log, "edit_file")[-1]
+    print(r)
+    assert "chose not to apply this edit" in r and "Their reason: keep 8080 for now" in r, r
+    assert "✗ not applied" in all_ and "why not: keep 8080 for now" in all_, all_
+
+
+def r39_edit_yes_to_all():
+    """a on a diff: this and later edits apply without asking (each still shown, with
+    ✓ applied · yes to all edits); commands still ask."""
+    work = _edit_work("all")
+    f = os.path.join(work, "app.conf")
+    with open(f, "w") as fh:
+        fh.write(_conf())
+    new = os.path.join(work, "notes.md")
+    mark = os.path.join(work, "MARK")
+    env, log, _ = fake("edit-all", [[
+        {"tool": "edit_file", "args": {"path": f, "why": "Changing the port", "edits": [{"old": "port = 8080", "new": "port = 9090"}]}},
+        {"tool": "edit_file", "args": {"path": f, "why": "Changing the workers", "edits": [{"old": "workers = 4", "new": "workers = 8"}]}},
+        {"tool": "write_file", "args": {"path": new, "why": "Writing notes", "content": "# Notes\n\nport moved to 9090\n"}},
+        {"tool": "run", "args": {"command": f"touch {S.q(mark)}", "why": "mark"}},
+        {"text": "done."},
+    ]])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"apply it\?", 30)
+    t.pump(0.5)
+    t.send("a")
+    t.wait_for(r"run it\?", 30)
+    t.pump(0.3)
+    t.dump("after yes to all edits: the command still asks")
+    t.send("n")
+    t.wait_for(r"why not", 5)
+    t.key("enter", after=0.3)
+    S.turn_done(t, 30)
+    t.dump_history(50)
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    with open(f) as fh:
+        got = fh.read()
+    assert "port = 9090" in got and "workers = 8" in got, got
+    with open(new) as fh:
+        assert fh.read() == "# Notes\n\nport moved to 9090\n"
+    assert not os.path.exists(mark), "yes to all edits does not run commands"
+    assert "yes to all edits: steve stops asking about file edits" in all_
+    assert all_.count("· yes to all edits") >= 2, "later edits are shown, marked"
+    assert "(new file)" in all_
+    res = _results(log)
+    print(res)
+    assert sum(r.startswith("Applied: ") for r in res) == 3, res
+
+
+def r40_undo():
+    """/undo shows the reverse diff and restores steve's last edit; again for the one
+    before (a new file is removed); then nothing is left. The agent is told."""
+    work = _edit_work("undo")
+    f = os.path.join(work, "app.conf")
+    with open(f, "w") as fh:
+        fh.write(_conf())
+    new = os.path.join(work, "new.txt")
+    env, log, _ = fake("edit-undo", [
+        [{"tool": "write_file", "args": {"path": new, "why": "Creating a file", "content": "hello\n"}},
+         {"tool": "edit_file", "args": {"path": f, "why": "Changing the port", "edits": [{"old": "port = 8080", "new": "port = 9090"}]}},
+         {"text": "done."}],
+        [{"text": "noted."}],
+    ])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "go")
+    # Wait for each box by its file, so a box still on screen is not taken for the next.
+    for name in ("new.txt", "app.conf"):
+        t.wait_for(name + r"[^\n]*─╮[\s\S]*apply it\?", 30)
+        t.pump(0.5)
+        t.send("y")
+        t.pump(0.3)
+    S.turn_done(t, 30)
+    with open(f) as fh:
+        assert "port = 9090" in fh.read()
+    S.ask(t, "/undo")
+    t.wait_for(r"undo it\?", 10)
+    t.pump(0.5)
+    t.dump("undo: the reverse diff")
+    L = "\n".join(t.lines())
+    assert "(undo)" in L and "5 - port = 9090" in L and "5 + port = 8080" in L, L
+    # Typing /undo counts as typing ahead: the card ignores keys for 600 ms after it.
+    t.pump(0.5)
+    t.send("y")
+    t.wait_for(r"✓ undone", 15, where="all")
+    with open(f) as fh:
+        assert fh.read() == _conf(), "the edit is undone"
+    S.ask(t, "/undo")
+    t.wait_for(r"undo it\?", 10)
+    t.pump(1.0)
+    L = "\n".join(t.lines())
+    assert "deletes the file" in L and "1 - hello" in L, L
+    t.send("y")
+    t.wait_for(r"✓ undone: removed", 15, where="all")
+    assert not os.path.exists(new), "the new file is removed"
+    S.ask(t, "/undo")
+    t.wait_for(r"nothing to undo", 10, where="all")
+    S.ask(t, "what changed?")
+    S.turn_done(t, 30)
+    t.dump_history(40)
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    assert "✓ undone" in all_ and "✓ undone: removed" in all_, all_
+    users = [e["text"] for e in events(log) if e.get("event") == "user"]
+    print(users[-1])
+    assert "The user undid your last edit of" in users[-1] and "app.conf" in users[-1], users[-1]
+    assert users[-1].rstrip().endswith("what changed?")
+
+
+def r41_edit_secret_refused():
+    """Secret, binary and special files are refused without a diff box; nothing is
+    written."""
+    work = _edit_work("secret")
+    env_file = os.path.join(work, ".env")
+    with open(env_file, "w") as fh:
+        fh.write("API_KEY=abc\n")
+    os.makedirs(os.path.join(work, ".ssh"))
+    with open(os.path.join(work, ".ssh", "config"), "w") as fh:
+        fh.write("Host x\n")
+    os.symlink(os.path.join(work, ".ssh", "config"), os.path.join(work, "harmless.txt"))
+    with open(os.path.join(work, "blob.bin"), "wb") as fh:
+        fh.write(b"\x00\x01binary")
+    env, log, _ = fake("edit-secret", [[
+        {"tool": "edit_file", "args": {"path": env_file, "why": "x", "edits": [{"old": "abc", "new": "def"}]}},
+        {"tool": "write_file", "args": {"path": os.path.join(work, "server.pem"), "why": "x", "content": "-----BEGIN-----\n"}},
+        {"tool": "edit_file", "args": {"path": os.path.join(work, "harmless.txt"), "why": "x", "edits": [{"old": "x", "new": "y"}]}},
+        {"tool": "write_file", "args": {"path": os.path.join(work, "blob.bin"), "why": "x", "content": "text"}},
+        {"tool": "write_file", "args": {"path": work, "why": "x", "content": "text"}},
+        {"text": "ok."},
+    ]])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "go")
+    S.turn_done(t, 30)
+    t.dump("refusals")
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    res = _results(log)
+    for r in res:
+        print(r)
+    assert len(res) == 5, res
+    assert all("never edits secret files" in r for r in res[:3]), res
+    assert "binary" in res[3] and "is a folder" in res[4], res
+    assert "apply it?" not in all_, "no diff box for a refused file"
+    assert all_.count("⊘ not edited") == 5, all_
+    with open(env_file) as fh:
+        assert fh.read() == "API_KEY=abc\n"
+    assert not os.path.exists(os.path.join(work, "server.pem"))
+    with open(os.path.join(work, ".ssh", "config")) as fh:
+        assert fh.read() == "Host x\n"
+
+
+def r42_edit_changed_on_disk():
+    """The file changes while the diff box waits: y refuses to write and tells the agent
+    to read it again; the user's change is kept."""
+    work = _edit_work("changed")
+    f = os.path.join(work, "app.conf")
+    with open(f, "w") as fh:
+        fh.write(_conf())
+    env, log, _ = fake("edit-changed", [[{"tool": "edit_file", "args": _edit_args(f)}, {"text": "ok."}]])
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "go")
+    t.wait_for(r"apply it\?", 30)
+    t.pump(0.5)
+    with open(f, "a") as fh:
+        fh.write("added by an editor\n")
+    t.send("y")
+    S.turn_done(t, 30)
+    t.dump_history(30)
+    all_ = t.text()
+    t.key("esc", after=0.4)
+    t.close()
+    with open(f) as fh:
+        assert fh.read() == _conf() + "added by an editor\n"
+    r = _results(log, "edit_file")[-1]
+    print(r)
+    assert "changed on disk since steve showed the diff" in r and "Read it again" in r, r
+    assert "✗ not applied: changed on disk" in all_, all_
+
+
+def r43_diff_screens():
+    """The diff box at 80 and 140 columns: several hunks, a new file, a long diff (whole
+    in scrollback, collapsed live) and wide characters, tabs and escapes."""
+    for cols in (80, 140):
+        work = _edit_work(f"screens{cols}")
+        f = os.path.join(work, "app.conf")
+        with open(f, "w") as fh:
+            fh.write(_conf())
+        long_f = os.path.join(work, "long.txt")
+        with open(long_f, "w") as fh:
+            fh.write("".join(f"row {i}\n" for i in range(1, 121)))
+        wide = os.path.join(work, "wide.txt")
+        with open(wide, "w") as fh:
+            fh.write("名前 = \"太郎\"\n\tindent = 1\nplain\n")
+        long_content = "".join(f"row {i}\n" if i % 7 else f"ROW {i} changed\n" for i in range(1, 121))
+        env, log, _ = fake(f"edit-screens{cols}", [[
+            {"tool": "edit_file", "args": _edit_args(f)},
+            {"tool": "write_file", "args": {"path": os.path.join(work, "hello.py"), "why": "Writing a small script",
+                                            "content": "#!/usr/bin/env python3\nprint(\"hello\")\n"}},
+            {"tool": "write_file", "args": {"path": long_f, "why": "Rewriting every seventh row", "content": long_content}},
+            {"tool": "edit_file", "args": {"path": wide, "why": "Renaming and adding an escape", "edits": [
+                {"old": "名前 = \"太郎\"", "new": "名前 = \"花子\" # 変更済み"},
+                {"old": "plain", "new": "plain \x1b[31mred?\x1b[0m\x07"}]}},
+            {"text": "done."},
+        ]])
+        t = shell(env, rows=40, cols=cols)
+        S.open_box(t)
+        S.ask(t, "go")
+        for label, name in (("several hunks", "app.conf"), ("new file", "hello.py"), ("long diff", "long.txt"),
+                            ("wide chars, tab, escape", "wide.txt")):
+            # By file name: the box before may still be on screen for a moment.
+            t.wait_for(name + r"[^\n]*─╮[\s\S]*apply it\?", 30)
+            t.pump(0.6)
+            t.dump(f"{cols} cols: {label}")
+            for l in t.lines():
+                assert len(l) <= cols
+            if label == "long diff":
+                L = "\n".join(t.lines())
+                assert "more lines" in L and "whole diff is above" in L, L
+                t.dump_history(70, f"{cols} cols: long diff, whole in scrollback")
+            t.send("y")
+            t.pump(0.4)
+        S.turn_done(t, 30)
+        t.dump_history(60, f"{cols} cols: scrollback after all four")
+        all_ = t.text()
+        t.key("esc", after=0.4)
+        t.close()
+        assert "\x1b" not in all_ and "^[[31m" in all_ and "^G" in all_, "escapes are shown, never sent"
+        assert "(new file)" in all_ and "+2 −0" in all_
+        assert "花子" in all_
+        assert all_.count("✓ applied") >= 3
+        with open(wide) as fh:
+            assert "\x1b[31m" in fh.read(), "the escape is written as given"
+
+
+def r44_history_counts():
+    """'how many times did I run git push? me vs agents' and 'how many on a day':
+    history_stats with filters counts every run (past the 50-row page), and no match is
+    0, not a failure (real atuin exits 1 when nothing matches)."""
+    hist = [{"id": f"02{i:04x}", "timestamp": f"2026-12-05T{i // 60:02d}:{i % 60:02d}:00Z", "exit": 1 if i % 10 == 0 else 0,
+             "command": "git push", "author": "steve", "agent": True} for i in range(60)]
+    hist += [{"id": f"03{i:04x}", "timestamp": f"2026-12-06T10:{i:02d}:00Z", "exit": 0, "command": "git push origin main",
+              "author": "me"} for i in range(5)]
+    hist += [{"id": "0400", "timestamp": "2026-12-07T10:00:00Z", "exit": 0, "command": "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz12", "author": "me"}]
+    env, log, work = fake("counts", [[
+        {"tool": "history_stats", "args": {"query": "git push"}},
+        {"tool": "history_stats", "args": {"after": "2026-12-05", "before": "2026-12-06"}},
+        {"tool": "history_stats", "args": {"query": "sqlplus"}},
+        {"tool": "history_search", "args": {"query": "sqlplus"}},
+        {"tool": "history_stats", "args": {"query": "ghp_a"}},
+        {"text": "65 in all."},
+    ]])
+    env["TZ"] = "UTC"
+    _seed_history(env["FAKE_ATUIN_DIR"], hist)
+    t = shell(env, rows=40)
+    S.open_box(t)
+    S.ask(t, "how many times did I run git push? me vs agents")
+    S.turn_done(t, 30)
+    t.pump(0.3)
+    t.dump("history counts")
+    L = "\n".join(t.lines())
+    assert "· history count git push" in L, L
+    t.key("esc", after=0.4)
+    t.close()
+    res = [e for e in events(log) if e.get("event") == "tool"]
+    for e in res:
+        print(e["name"], e["args"], "->\n" + e["result"])
+    r = [e["result"] for e in res]
+    assert ": 65 runs, 6 failed; typed by the user: 5, run by agents: 60" in r[0], r[0]
+    assert ": 60 runs, 6 failed; typed by the user: 0, run by agents: 60" in r[1], r[1]
+    assert ": 0 runs." in r[2] and "do not say the search failed" in r[2], r[2]
+    assert r[3].startswith("No matching commands"), r[3]
+    assert ": 0 runs." in r[4], "a match on a hidden part is not counted: " + r[4]
+
+
 SCENARIOS = {f.__name__: f for f in [r1_typeahead, r2_tall_approval, r3_ctrl_c_only_command, r4_text_then_tool,
                                       r5_bad_resume, r6_suggest_rm_mid_task, r7_multi_select_empty, r8_narrow,
                                       r9_pipe, r10_blank_rows, r11_cursor_orphans, r12_pi_long_call,
@@ -1175,7 +1929,14 @@ SCENARIOS = {f.__name__: f for f in [r1_typeahead, r2_tall_approval, r3_ctrl_c_o
                                       r17_memory, r18_atuin_history, r19_slow_or_missing_atuin,
                                       r20_name_card_edges, r21_hung_atuin, r22_setup_first_launch,
                                       r23_setup_slash_keeps_config, r24_setup_esc_and_ctrl_c, r25_setup_command,
-                                      r26_setup_typed_during_check, r27_setup_cancel_and_stray_keys]}
+                                      r26_setup_typed_during_check, r27_setup_cancel_and_stray_keys,
+                                      r28_history_privacy, r29_how_far_back, r30_setup_slow_check,
+                                      r31_pipeline_status_and_log, r32_ctrl_c_reported,
+                                      r33_readonly_stdin_and_typeahead, r34_esc_after_run,
+                                      r35_suggestion_cards, r36_ask_user_skip, r37_edit_approve,
+                                      r38_edit_refuse_reason, r39_edit_yes_to_all, r40_undo,
+                                      r41_edit_secret_refused, r42_edit_changed_on_disk, r43_diff_screens,
+                                      r44_history_counts]}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(SCENARIOS)

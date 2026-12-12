@@ -3,14 +3,16 @@
 
 use crate::agent::{self, Ev, Handle, Kind, McpLaunch, SessionOpts};
 use crate::config::Config;
+use crate::edit::{self, Plan};
 use crate::memory::{self, Memory};
 use crate::readonly::classify;
 use crate::run::{self, Outcome, RunOpts, Signals};
 use crate::state::{self, Saved};
 use crate::text::block::{
     ASK, BOX, BoxSpec, CARD, SPIN, approval_box, box_width, boxed, card_width, command_rows,
-    fits_box, left_room, note_lines, plural, title, wrap,
+    fits_box, left_room, note_lines, plural, title, under_hook, wrap,
 };
+use crate::text::diff::{self, Diff, DiffSpec, Head, MAX_ROWS};
 use crate::text::message::{ANSI_MSG, Message, PLAIN_MSG, msg_width};
 use crate::tools::{ToolCall, ToolReply, ToolRx, ToolTx};
 use crate::ui::input::{Act, InputBox};
@@ -46,6 +48,10 @@ const BOLD: &str = "\x1b[1m";
 const MAG: &str = "\x1b[35m";
 const RED: &str = "\x1b[31m";
 const YEL: &str = "\x1b[33m";
+const GRN: &str = "\x1b[32m";
+
+/// The reply to a skipped ask_user question.
+const SKIPPED: &str = "The user skipped the question. Do not ask it again in any form, in prose or with ask_user; say in one line that nothing was changed, and stop.";
 
 static DELETES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(^|[\s;|&/])(rm|rmdir|unlink|srm|trash|shred)(\s|$)|-delete\b|\bbrew\s+(cleanup|autoremove|uninstall|remove|rm)\b|\btmutil\s+delete|\bdiskutil\s+(erase|zero|secureErase|reformat|deleteVolume|apfs\s+delete)").unwrap()
@@ -66,6 +72,14 @@ enum Flow {
     Interrupt,
     /// Leave steve (Tab on a suggestion, Esc).
     Quit,
+}
+
+/// The user's answer to a diff box.
+enum EditDecision {
+    Yes,
+    No(String),
+    Cancel,
+    Gone,
 }
 
 enum Decision {
@@ -97,8 +111,15 @@ pub struct App {
     sent_first: bool,
     input: InputBox,
     auto: bool,
-    /// Messages sent in this conversation (the first is the quick request).
-    turns: usize,
+    /// Yes to all file edits in this conversation (separate from `auto`, which is for
+    /// commands: one never implies the other).
+    auto_edits: bool,
+    /// The last command that finished in this turn, while the agent has not yet
+    /// answered after it. An interrupt right then (Esc just as a box closes) can make
+    /// the CLI drop the result, so it is carried into the next message.
+    last_run: Option<String>,
+    /// What the next message starts with (see last_run).
+    carry: Option<String>,
     /// When the user last typed ahead while the agent worked.
     typed_at: Option<Instant>,
     /// A resumed session that has not answered yet: if it fails, start a new one.
@@ -183,8 +204,57 @@ fn looks_like_request(t: &str) -> bool {
             first.as_str(),
             "how" | "what" | "why" | "where" | "when" | "which" | "can" | "could" | "show"
                 | "find" | "list" | "fix" | "help" | "is" | "are" | "do" | "does" | "clean"
-                | "delete" | "remove" | "check" | "run" | "make" | "explain"
+                | "delete" | "remove" | "check" | "run" | "make" | "explain" | "who"
+                | "whoami" | "whats" | "what's" | "tell" | "give" | "get" | "open" | "search"
+                | "set" | "install" | "update"
         )
+}
+
+/// history_search's arguments.
+fn history_query(a: &Value) -> crate::atuin::Query {
+    let st = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let authors = match a.get("authors") {
+        Some(Value::Array(v)) => v.iter().filter_map(Value::as_str).map(String::from).collect(),
+        Some(Value::String(s)) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect(),
+        _ => vec![],
+    };
+    crate::atuin::Query {
+        text: st("query"),
+        limit: a.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
+        oldest: st("order").eq_ignore_ascii_case("oldest"),
+        after: st("after"),
+        before: st("before"),
+        offset: a.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+        filter_mode: st("filter_mode"),
+        authors,
+        all_runs: a.get("all_runs").and_then(Value::as_bool),
+        only_failed: a.get("only_failed").and_then(Value::as_bool).unwrap_or(false),
+        exit: a.get("exit").and_then(Value::as_i64),
+    }
+}
+
+/// The scrollback line for a history search: the words and any filters.
+fn history_label(q: &crate::atuin::Query) -> String {
+    let mut v = vec![];
+    if !q.text.trim().is_empty() {
+        v.push(q.text.trim().to_string());
+    }
+    if q.oldest {
+        v.push("(oldest)".into());
+    }
+    if !q.after.is_empty() {
+        v.push(format!("after {}", q.after.trim()));
+    }
+    if !q.before.is_empty() {
+        v.push(format!("before {}", q.before.trim()));
+    }
+    if !q.filter_mode.is_empty() && q.filter_mode != "global" {
+        v.push(format!("({})", q.filter_mode));
+    }
+    if q.only_failed {
+        v.push("(failed)".into());
+    }
+    v.join(" ")
 }
 
 /// A line the user typed (or answered), for scrollback: a marker, then bold text
@@ -309,7 +379,9 @@ impl App {
             sent_first: false,
             input,
             auto: false,
-            turns: 0,
+            auto_edits: false,
+            last_run: None,
+            carry: None,
             typed_at: None,
             unconfirmed: false,
             retry: false,
@@ -575,7 +647,6 @@ impl App {
             run_dir: self.run_dir.clone(),
             mcp: self.mcp.clone(),
             tools: self.tool_tx.clone(),
-            atuin: true,
         };
         self.unconfirmed = resume.is_some();
         self.session = resume;
@@ -639,6 +710,7 @@ impl App {
         self.model = model.unwrap_or_else(|| self.cfg.model(k));
         self.sent_first = false;
         self.auto = false;
+        self.auto_edits = false;
         if let Some(why) = k.experimental() {
             self.notes
                 .push(format!("{YEL}{} is experimental: {why}{R}", k.name()));
@@ -755,8 +827,8 @@ impl App {
         self.finish().await
     }
 
-    /// /agent NAME, /model NAME, /setup, /memory, /forget N. True when the text was one
-    /// of these.
+    /// /agent NAME, /model NAME, /setup, /memory, /forget N, /undo. True when the text
+    /// was one of these.
     async fn slash(&mut self, text: &str) -> bool {
         let t = text.trim();
         let (cmd, arg) = t
@@ -798,6 +870,10 @@ impl App {
                 self.notes.push(note("usage: /forget N (the number /memory shows)"));
                 true
             }
+            "/undo" if arg.is_empty() => {
+                self.undo_cmd().await;
+                true
+            }
             _ => false,
         }
     }
@@ -813,7 +889,6 @@ impl App {
         }
         self.input.remember(&text);
         self.input.clear();
-        self.turns += 1;
         if self.handle.is_none() {
             let resume = self.session.clone();
             self.start_backend(resume);
@@ -854,6 +929,9 @@ impl App {
             if self.load_memory(wait).await {
                 self.mem_in_prompt = true;
                 mem = self.about().memory;
+            } else if !self.sent_first && self.mem_task.is_some() {
+                // Still loading: the agent must not say there are no notes.
+                mem = crate::prompt::MEMORY_LOADING.to_string();
             }
         }
         let msg = if self.sent_first {
@@ -879,6 +957,10 @@ impl App {
                 ctx = format!("{mem}\n{ctx}");
             }
             crate::prompt::first_message(&ctx, text)
+        };
+        let msg = match self.carry.take() {
+            Some(c) => format!("{c}\n{msg}"),
+            None => msg,
         };
         let Some(h) = &self.handle else {
             self.flush_notes();
@@ -998,6 +1080,7 @@ impl App {
         let mut n = 0usize;
         let mut tick = tokio::time::interval(Duration::from_millis(80));
         let cols = || msg_width(Some(size().0));
+        self.last_run = None;
         self.input
             .set_placeholder("steve is working; you can type ahead");
         loop {
@@ -1021,6 +1104,7 @@ impl App {
                         Ev::Session(id) => { self.session = Some(id); self.save(); }
                         Ev::TextStart => { self.end_msg(&mut msg); if !interrupted { msg = Some(Message::new(if self.scr.tty { ANSI_MSG } else { PLAIN_MSG }, cols())); } }
                         Ev::Text(t) => {
+                            if !interrupted { self.last_run = None; }
                             if msg.is_none() && !interrupted {
                                 msg = Some(Message::new(if self.scr.tty { ANSI_MSG } else { PLAIN_MSG }, cols()));
                             }
@@ -1034,7 +1118,7 @@ impl App {
                         }
                         Ev::TextEnd => { self.end_msg(&mut msg); label = "working".into(); }
                         Ev::Thinking => label = "thinking".into(),
-                        Ev::Tool(s) => { self.end_msg(&mut msg); self.scr.push(Section::Tool, vec![note(&format!("  · {}", one_line(&s)))]); label = "working".into(); }
+                        Ev::Tool(s) => { self.last_run = None; self.end_msg(&mut msg); self.scr.push(Section::Tool, vec![note(&format!("  · {}", one_line(&s)))]); label = "working".into(); }
                         Ev::ToolFailed(s) => self.scr.push(Section::Tool, vec![note(&format!("    ✗ {}", one_line(&s)))]),
                         Ev::Denied(s) => self.scr.push(Section::Tool, vec![format!("  {YEL}⊘ refused the agent's own tool:{R} {DIM}{}{R}", one_line(&s))]),
                         Ev::Retry(s) => label = format!("{s} · Esc stops"),
@@ -1073,10 +1157,12 @@ impl App {
                     self.unconfirmed = false;
                     self.waiting = Some(call.reply);
                     let (reply, flow) = self.tool(&call.name, &call.args).await;
+                    self.last_run = finished_run(&call.name, &call.args, &reply);
                     if let Some(tx) = self.waiting.take() { let _ = tx.send(reply); }
                     match flow {
                         Flow::Go => label = "thinking".into(),
                         Flow::Interrupt => {
+                            self.carry = self.last_run.take();
                             interrupted = true;
                             stop_at = Some(Instant::now());
                             if let Some(h) = &self.handle { h.interrupt(); }
@@ -1091,6 +1177,7 @@ impl App {
                     match ev {
                         Some(Event::Key(k)) if is_stop(&k) => {
                             if interrupted { return true; }
+                            self.carry = self.last_run.take();
                             interrupted = true;
                             stop_at = Some(Instant::now());
                             self.end_msg(&mut msg);
@@ -1121,6 +1208,7 @@ impl App {
                 // command's Ctrl-C. Without one, it stops the agent.
                 _ = self.sig.int.recv(), if !self.scr.tty => {
                     if interrupted { return true; }
+                    self.carry = self.last_run.take();
                     interrupted = true;
                     stop_at = Some(Instant::now());
                     if let Some(h) = &self.handle { h.interrupt(); }
@@ -1157,15 +1245,15 @@ impl App {
             }
             "remember" => self.tool_remember(&s("fact"), &s("kind")).await,
             "forget" => self.tool_forget(&s("fact")).await,
-            "history_search" => {
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-                (self.tool_history(&s("query"), limit).await, Flow::Go)
-            }
+            "history_search" => (self.tool_history(history_query(args)).await, Flow::Go),
+            "history_stats" => (self.tool_history_stats(history_query(args)).await, Flow::Go),
+            "history_output" => (self.tool_history_output(&s("id")).await, Flow::Go),
             "suggest_command" => {
                 self.tool_suggest(s("command").trim().to_string(), s("explanation"))
                     .await
             }
             "ask_user" => self.tool_ask(args).await,
+            "edit_file" | "write_file" => self.tool_edit(name, args).await,
             _ => (ToolReply::err(format!("unknown tool {name}")), Flow::Go),
         }
     }
@@ -1320,16 +1408,48 @@ impl App {
         }
     }
 
-    async fn tool_history(&mut self, query: &str, limit: usize) -> ToolReply {
+    async fn tool_history(&mut self, q: crate::atuin::Query) -> ToolReply {
         self.scr.push(
             Section::Tool,
-            vec![note(&format!("  · history search {}", one_line(query)))],
+            vec![note(&format!("  · history search {}", one_line(&history_label(&q))))],
         );
-        let q = query.to_string();
-        match tokio::task::spawn_blocking(move || crate::atuin::search(&q, limit)).await {
+        match tokio::task::spawn_blocking(move || crate::atuin::search(&q)).await {
             Ok(Ok(s)) => ToolReply::ok(s),
             Ok(Err(e)) => ToolReply::err(e),
             Err(_) => ToolReply::err("history search failed."),
+        }
+    }
+
+    async fn tool_history_stats(&mut self, q: crate::atuin::Query) -> ToolReply {
+        let counting = crate::atuin::counts_something(&q);
+        let label = if counting {
+            format!("  · history count {}", one_line(&history_label(&q)))
+        } else {
+            "  · history stats".to_string()
+        };
+        self.scr.push(Section::Tool, vec![note(label.trim_end())]);
+        let job = move || {
+            if counting {
+                crate::atuin::count(&q)
+            } else {
+                crate::atuin::stats()
+            }
+        };
+        match tokio::task::spawn_blocking(job).await {
+            Ok(Ok(s)) => ToolReply::ok(s),
+            Ok(Err(e)) => ToolReply::err(e),
+            Err(_) => ToolReply::err("history stats failed."),
+        }
+    }
+
+    async fn tool_history_output(&mut self, id: &str) -> ToolReply {
+        self.scr.push(
+            Section::Tool,
+            vec![note(&format!("  · history output {}", one_line(id)))],
+        );
+        match crate::atuin::output_of(id.trim()).await {
+            Ok(s) => ToolReply::ok(s),
+            Err(e) => ToolReply::err(e),
         }
     }
 
@@ -1345,14 +1465,47 @@ impl App {
         let o = RunOpts {
             read_only,
             whole,
-            timeout: self.cfg.timeout,
+            timeout: if read_only && self.cfg.timeout == 0 {
+                run::READ_ONLY_LIMIT
+            } else {
+                self.cfg.timeout
+            },
             cwd: self.cwd.clone(),
             intent: why.to_string(),
             hook,
         };
-        match run::run(&mut self.scr, &mut self.sig, cmd, o).await {
+        let r = match run::run(&mut self.scr, &mut self.sig, cmd, o).await {
             Outcome::Done(s) => (s, false),
             Outcome::Quit(s) => (s, true),
+        };
+        self.take_typeahead();
+        r
+    }
+
+    /// Keys typed while a read-only command ran: letters and edits go into the reply
+    /// box (never Enter, Esc or Tab, so they cannot answer a card or stop the turn).
+    fn take_typeahead(&mut self) {
+        let evs = std::mem::take(&mut self.scr.typeahead);
+        let mut any = false;
+        for ev in evs {
+            match ev {
+                Event::Key(k)
+                    if k.kind != KeyEventKind::Release
+                        && matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace)
+                        && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.input.key(k);
+                    any = true;
+                }
+                Event::Paste(t) => {
+                    self.input.paste(&t);
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        if any {
+            self.typed_at = Some(Instant::now());
         }
     }
 
@@ -1362,6 +1515,16 @@ impl App {
     /// terminal wide enough for a box, the note ends in a `│` that the box's `╰─▶`
     /// picks up; true when it does. Without a terminal it is plain and never cut.
     fn note_above(&mut self, why: &str) -> bool {
+        let (lines, hook) = self.note_rows(why);
+        if lines.is_empty() {
+            return false;
+        }
+        self.scr.push(Section::Note, lines);
+        hook
+    }
+
+    /// The note's lines (see note_above), and whether they end in a hook.
+    fn note_rows(&self, why: &str) -> (Vec<String>, bool) {
         let cols = size().0;
         let hook = self.scr.tty && fits_box(Some(cols));
         let w = if !self.scr.tty {
@@ -1372,11 +1535,8 @@ impl App {
             (cols as usize).saturating_sub(3).max(8)
         };
         let lines = note_lines(why, w, &BOX, hook);
-        if lines.is_empty() {
-            return false;
-        }
-        self.scr.push(Section::Note, lines);
-        hook
+        let hook = hook && !lines.is_empty();
+        (lines, hook)
     }
 
     async fn tool_run(&mut self, cmd: String, why: String) -> (ToolReply, Flow) {
@@ -1587,6 +1747,372 @@ impl App {
         }
     }
 
+    // ---------- file edits ----------
+
+    /// Where this shell's edit backups go (for /undo): the plugin's per-shell folder,
+    /// or steve's own folder without the plugin.
+    fn backups(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .unwrap_or_else(state::base_dir)
+            .join("edits")
+    }
+
+    /// A diff box, under the note's hook when `why` is given: note lines, then the box.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_view(
+        &self,
+        p: &Plan,
+        d: &Diff,
+        why: &str,
+        tag: &str,
+        st: &crate::text::block::Style,
+        foot: &str,
+        foot_right: &str,
+        max_rows: Option<usize>,
+        gap_note: &str,
+    ) -> Vec<String> {
+        let (mut lines, hook) = self.note_rows(why);
+        let w = self.edit_width(why);
+        let lead = if p.link {
+            // Cut in the middle, so the file name (where the write goes) stays.
+            let pre = "↪ follows the link to ";
+            let room = w.saturating_sub(4 + crate::text::block::width(pre)).max(8);
+            vec![format!(
+                "{DIM}{pre}{}{R}",
+                crate::stall::mid_trunc(&diff::shown(&edit::tilde(&p.target)), room)
+            )]
+        } else {
+            vec![]
+        };
+        let b = diff::diff_box(DiffSpec {
+            head: Head {
+                path: &p.shown,
+                new_file: p.is_new(),
+                delete: p.new.is_none(),
+                tag,
+            },
+            diff: d,
+            lead,
+            max_rows,
+            gap_note,
+            foot,
+            foot_right,
+            w,
+            st,
+        });
+        lines.extend(if hook { under_hook(b, &BOX) } else { b });
+        lines
+    }
+
+    /// The diff box's width: the card's, 4 columns less under the note's hook.
+    fn edit_width(&self, why: &str) -> usize {
+        let w = card_width(Some(size().0));
+        if self.note_rows(why).1 { w.saturating_sub(4).max(20) } else { w }
+    }
+
+    /// Put the finished diff box (or, when the whole diff is already above, one line)
+    /// into scrollback with its footer. The box is whole: the user saw all of it live
+    /// (a longer one went to scrollback whole first), and under yes to all edits it is
+    /// the only place the change is shown.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_record(&mut self, p: &Plan, d: &Diff, why: &str, tag: &str, tall: bool, mark: &str, right: &str) {
+        if tall {
+            let counts = format!("+{} −{}", d.added, d.removed);
+            let room = card_width(Some(size().0))
+                .saturating_sub(crate::text::block::width(mark) + counts.len() + 4)
+                .max(12);
+            let path = crate::stall::mid_trunc(&diff::shown(&p.shown), room);
+            self.scr.push(
+                Section::Tool,
+                vec![format!("  {mark}{R}{DIM} {path} {counts}{R}")],
+            );
+            return;
+        }
+        let right = if right.is_empty() {
+            String::new()
+        } else {
+            format!("{DIM}{right}{R}")
+        };
+        let lines = self.edit_view(p, d, why, tag, &BOX, mark, &right, None, "");
+        let k = if self.note_rows(why).0.is_empty() {
+            Section::Tool
+        } else {
+            Section::Note
+        };
+        self.scr.push(k, lines);
+    }
+
+    /// The diff box with its keys. A diff longer than MAX_ROWS (or taller than the live
+    /// area) goes to scrollback whole first, so nothing the user approves is hidden;
+    /// the live area then shows its start and the keys. Returns the answer and whether
+    /// the whole diff went to scrollback.
+    async fn approve_edit(&mut self, p: &Plan, d: &Diff, why: &str, undo: bool) -> (EditDecision, bool) {
+        self.scr.keys.drain();
+        let mut settle = Settle::new(self.typed_at);
+        let tag = if undo { "undo" } else { "" };
+        let wide = size().0 >= 56;
+        let prompt = match (undo, wide) {
+            (false, true) => format!(
+                "  {DIM}apply it?{R} {BOLD}y{R}{DIM}/Enter yes · {R}{BOLD}n{R}{DIM} no · {R}{BOLD}a{R}{DIM} yes to all edits{R}"
+            ),
+            (false, false) => format!("  {DIM}apply it?{R} {BOLD}y n a{R}"),
+            (true, true) => format!("  {DIM}undo it?{R} {BOLD}y{R}{DIM}/Enter yes · {R}{BOLD}n{R}{DIM} no{R}"),
+            (true, false) => format!("  {DIM}undo it?{R} {BOLD}y n{R}"),
+        };
+        let mut tall = false;
+        loop {
+            let full = self.edit_view(p, d, why, tag, &ASK, "", "", None, "");
+            // Rows as drawn: under the hook the box is narrower and lines wrap more.
+            let long = diff::rows(d, self.edit_width(why).saturating_sub(4), &ASK).len() > MAX_ROWS;
+            if !tall && (long || !self.scr.fits(full.len(), None, 1)) {
+                tall = true;
+                let whole = self.edit_view(p, d, why, tag, &BOX, "", "", None, "");
+                let k = if self.note_rows(why).0.is_empty() { Section::Tool } else { Section::Note };
+                self.scr.push(k, whole);
+            }
+            let lines = if tall {
+                let mut v = vec![];
+                for max in (1..=MAX_ROWS).rev() {
+                    v = self.edit_view(p, d, "", tag, &ASK, "", "", Some(max), "(the whole diff is above)");
+                    if self.scr.fits(v.len(), None, 1) {
+                        break;
+                    }
+                }
+                v
+            } else {
+                full
+            };
+            self.scr.draw(&lines, None, std::slice::from_ref(&prompt));
+            let k = tokio::select! {
+                ev = self.scr.keys.rx.recv() => match ev { Some(Event::Key(k)) if k.kind != KeyEventKind::Release => k, Some(Event::Resize(..)) => { let _ = self.scr.resized(); continue } None => return (EditDecision::Cancel, tall), _ => continue },
+                _ = self.sig.winch.recv() => { let _ = self.scr.resized(); continue }
+                _ = self.sig.term.recv() => return (EditDecision::Cancel, tall),
+                _ = self.sig.hup.recv() => return (EditDecision::Cancel, tall),
+                _ = gone(&mut self.waiting) => {
+                    self.edit_record(p, d, why, tag, tall, &format!("{RED}✗"), "");
+                    self.scr.push_more(vec![note("  the agent stopped waiting; not applied")]);
+                    return (EditDecision::Gone, tall);
+                }
+            };
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            let not = if undo { "kept as it is" } else { "not applied" };
+            if ctrl && k.code == KeyCode::Char('c') {
+                self.edit_record(p, d, why, tag, tall, &format!("{RED}✗ cancelled"), "");
+                return (EditDecision::Cancel, tall);
+            }
+            if !settle.ok() {
+                self.swallow(k, settle.busy, None);
+                continue;
+            }
+            match k.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    return (EditDecision::Yes, tall);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if !ctrl && !undo => {
+                    self.auto_edits = true;
+                    self.scr.push(
+                        Section::Tool,
+                        vec![note(
+                            "  yes to all edits: steve stops asking about file edits in this conversation (commands still ask)",
+                        )],
+                    );
+                    return (EditDecision::Yes, tall);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.edit_record(p, d, why, tag, tall, &format!("{RED}✗ {not}"), "");
+                    if undo {
+                        return (EditDecision::No(String::new()), tall);
+                    }
+                    let r = self
+                        .line("why not? (Enter to skip)", "")
+                        .await
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !r.is_empty() {
+                        self.scr
+                            .push_more(vec![format!("  {DIM}why not:{R} {}", one_line(&r))]);
+                    }
+                    return (EditDecision::No(r), tall);
+                }
+                KeyCode::Char('d') if ctrl => {
+                    self.edit_record(p, d, why, tag, tall, &format!("{RED}✗ {not}"), "");
+                    return (EditDecision::No(String::new()), tall);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// edit_file and write_file: refuse what steve never edits, show the diff, apply
+    /// only what the user approved.
+    async fn tool_edit(&mut self, name: &str, args: &Value) -> (ToolReply, Flow) {
+        let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        let why = args
+            .get("why")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let plan = if name == "edit_file" {
+            let edits: Vec<edit::Replace> = args
+                .get("edits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|e| edit::Replace {
+                    old: e.get("old").and_then(Value::as_str).unwrap_or("").to_string(),
+                    new: e.get("new").and_then(Value::as_str).unwrap_or("").to_string(),
+                })
+                .collect();
+            edit::prepare_edit(path, &edits, &self.cwd)
+        } else {
+            match args.get("content").and_then(Value::as_str) {
+                Some(c) => edit::prepare_write(path, c, &self.cwd),
+                None => Err("No content given.".to_string()),
+            }
+        };
+        let p = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                // The reason names the file.
+                self.scr.push(
+                    Section::Tool,
+                    vec![format!("  {YEL}⊘ not edited:{R} {DIM}{}{R}", one_line(&e))],
+                );
+                return (ToolReply::err(e), Flow::Go);
+            }
+        };
+        let d = diff::diff(p.old.as_deref().unwrap_or(""), p.new.as_deref().unwrap_or(""));
+        if !self.scr.tty {
+            let lines = self.edit_view(&p, &d, &why, "", &BOX, "✗ not applied (no terminal to ask)", "", None, "");
+            self.scr.push(Section::Tool, lines);
+            return (
+                ToolReply::ok("There is no terminal to ask the user for approval. The file was not changed."),
+                Flow::Go,
+            );
+        }
+        let (dec, tall) = if self.auto_edits {
+            (EditDecision::Yes, false)
+        } else {
+            self.approve_edit(&p, &d, &why, false).await
+        };
+        match dec {
+            EditDecision::Yes => {
+                let started = Instant::now();
+                match edit::apply(&p, Some(&self.backups())) {
+                    Ok(()) => {
+                        let mark = if self.auto_edits {
+                            format!("{GRN}✓ applied{R}{DIM} · yes to all edits")
+                        } else {
+                            format!("{GRN}✓ applied")
+                        };
+                        self.edit_record(&p, &d, &why, "", tall, &mark, "/undo restores it");
+                        if let Some(rec) = crate::atuin::Record::start(&format!("edit {}", p.shown), &self.cwd, &why) {
+                            rec.end(0, started.elapsed());
+                        }
+                        let link = if p.link {
+                            format!(" (through the link; {} was written)", edit::tilde(&p.target))
+                        } else {
+                            String::new()
+                        };
+                        (
+                            ToolReply::ok(format!(
+                                "Applied: {}{link}, {}. The user can undo it with /undo.",
+                                p.shown,
+                                diff::counts(&d)
+                            )),
+                            Flow::Go,
+                        )
+                    }
+                    Err(e) => {
+                        let changed = e == edit::CHANGED;
+                        let mark = format!("{RED}✗ not applied: {}", one_line(&e));
+                        self.edit_record(&p, &d, &why, "", tall, &mark, "");
+                        let text = if changed {
+                            format!("Not applied: {} {}. Read it again and redo the edit against its current contents.", p.shown, edit::CHANGED)
+                        } else {
+                            format!("Not applied: {e}")
+                        };
+                        (ToolReply::err(text), Flow::Go)
+                    }
+                }
+            }
+            EditDecision::No(r) => (
+                ToolReply::ok(format!(
+                    "The user chose not to apply this edit to {}; the file was not changed. {}",
+                    p.shown,
+                    if r.is_empty() {
+                        "They gave no reason. Do not make the same change another way (a command, sed or a redirect); ask what they want instead.".to_string()
+                    } else {
+                        format!("Their reason: {r}")
+                    }
+                )),
+                Flow::Go,
+            ),
+            EditDecision::Cancel => (
+                ToolReply::ok("The user pressed Ctrl-C. The file was not changed. Stop and wait for the user."),
+                Flow::Interrupt,
+            ),
+            EditDecision::Gone => (ToolReply::ok("Cancelled; the file was not changed."), Flow::Go),
+        }
+    }
+
+    /// /undo: put back the file steve's last edit in this shell changed (a file it
+    /// created is removed), after showing that change as a diff.
+    async fn undo_cmd(&mut self) {
+        let dir = self.backups();
+        let Some((n, m)) = edit::last(&dir) else {
+            self.scr.push(
+                Section::Tool,
+                vec![note("  nothing to undo: steve has not edited a file in this shell")],
+            );
+            return;
+        };
+        let p = match edit::undo_plan(&dir, n, &m) {
+            Ok(p) => p,
+            Err(e) => {
+                if e.contains("already as it was") {
+                    edit::drop_backup(&dir, n);
+                }
+                self.scr.push(
+                    Section::Tool,
+                    vec![format!("  {YEL}cannot undo:{R} {DIM}{}{R}", one_line(&e))],
+                );
+                return;
+            }
+        };
+        let d = diff::diff(p.old.as_deref().unwrap_or(""), p.new.as_deref().unwrap_or(""));
+        let why = "Restoring the file as it was before steve's edit";
+        let (dec, tall) = self.approve_edit(&p, &d, why, true).await;
+        if !matches!(dec, EditDecision::Yes) {
+            return;
+        }
+        match edit::apply(&p, None) {
+            Ok(()) => {
+                edit::drop_backup(&dir, n);
+                let mark = if p.new.is_none() {
+                    format!("{GRN}✓ undone: removed")
+                } else {
+                    format!("{GRN}✓ undone")
+                };
+                self.edit_record(&p, &d, why, "undo", tall, &mark, "");
+                let msg = format!(
+                    "(The user undid your last edit of {} with /undo; the file is as it was before that edit.)",
+                    p.shown
+                );
+                self.carry = Some(match self.carry.take() {
+                    Some(c) => format!("{c}\n{msg}"),
+                    None => msg,
+                });
+            }
+            Err(e) => {
+                let mark = format!("{RED}✗ not undone: {}", one_line(&e));
+                self.edit_record(&p, &d, why, "undo", tall, &mark, "");
+            }
+        }
+    }
+
     /// A one-off line of input in the box. None on Esc or Ctrl-C.
     async fn line(&mut self, title: &str, prefill: &str) -> Option<String> {
         let mut ib = InputBox::new("");
@@ -1673,9 +2199,9 @@ impl App {
         let ro = v.ok();
         let reason = ask_reason(&v);
         let deletes = DELETES.is_match(&cmd);
-        // Enter runs the answer to a quick request at once. Anything that deletes, and
-        // a suggestion in the middle of a task, gets the approval box first.
-        let direct = ro || (self.turns <= 1 && !deletes);
+        // Enter runs a read-only command at once. Anything else (it may change
+        // something: brew install, sudo, sed -i) gets the approval box first.
+        let direct = ro;
         let verdict = if ro {
             String::new()
         } else if deletes {
@@ -1685,19 +2211,21 @@ impl App {
             )
         } else {
             format!(
-                "{DIM}not read-only: {}{R}",
+                "{DIM}asks before running: {}{R}",
                 crate::text::message::sanitize(&reason)
             )
         };
         let mut ib = InputBox::new("or type a reply");
         let ch = Chrome {
-            title: if direct {
-                "Tab puts it on your prompt · Enter runs it".into()
-            } else {
-                "Tab puts it on your prompt · Enter asks to run it".into()
+            // A short form when the long one would be cut (50 columns).
+            title: match (direct, card_width(Some(size().0)) >= 56) {
+                (true, true) => "Tab puts it on your prompt · Enter runs it".into(),
+                (false, true) => "Tab puts it on your prompt · Enter asks to run it".into(),
+                (true, false) => "Tab: prompt · Enter: run".into(),
+                (false, false) => "Tab: prompt · Enter: ask".into(),
             },
             sub: String::new(),
-            hint: "type to reply · Esc cancels".into(),
+            hint: "type to reply · Esc dismisses".into(),
             border: dim(),
         };
         let mut tall = false;
@@ -1775,6 +2303,10 @@ impl App {
                         );
                     }
                     Act::Cancel => {
+                        // The card stays in scrollback (only Tab erases it in place),
+                        // so a resumed conversation can still refer to it.
+                        let card = record(self, "dismissed");
+                        self.scr.push(Section::Tool, card);
                         return (
                             ToolReply::ok("The user dismissed the suggestion."),
                             Flow::Quit,
@@ -2024,14 +2556,15 @@ impl App {
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('q') => {
-                    self.scr.push(
-                        Section::User,
-                        marked(&format!("{MAG}?{R}"), &format!("{q} {DIM}→ skipped{R}")),
-                    );
+                    // The options stay in scrollback (dimmed), so what was skipped is
+                    // still readable.
+                    let labels: Vec<&str> = opts.iter().map(|(l, _)| l.trim()).collect();
+                    let mut lines =
+                        marked(&format!("{MAG}?{R}"), &format!("{q} {DIM}→ skipped{R}"));
+                    lines.extend(marked(" ", &format!("{DIM}{}{R}", labels.join(" · "))));
+                    self.scr.push(Section::User, lines);
                     return (
-                        ToolReply::ok(
-                            "The user skipped the question without answering. Do not ask it again; ask in a different way or stop.",
-                        ),
+                        ToolReply::ok(SKIPPED),
                         Flow::Go,
                     );
                 }
@@ -2113,6 +2646,34 @@ impl App {
         tokio::time::sleep(Duration::from_millis(30)).await;
         0
     }
+}
+
+/// For a run (or a suggestion the user ran) that finished: what the next message
+/// says about it if the agent is stopped before it answers.
+fn finished_run(name: &str, args: &Value, reply: &ToolReply) -> Option<String> {
+    if !reply.is_error && matches!(name, "edit_file" | "write_file") && reply.text.starts_with("Applied: ") {
+        return Some(format!("(Before you were stopped, your {name} call had already finished: {})", reply.text.trim()));
+    }
+    if reply.is_error || !matches!(name, "run" | "suggest_command") {
+        return None;
+    }
+    let last = reply.text.trim_end().lines().last().unwrap_or("");
+    if !(last.starts_with("[exit ") || last.starts_with("[stopped by ")) {
+        return None;
+    }
+    let cmd = one_line(args.get("command").and_then(Value::as_str).unwrap_or(""));
+    let t = reply.text.trim_end();
+    let n = t.chars().count();
+    let body = if n > 2000 {
+        let head: String = t.chars().take(600).collect();
+        let tail: String = t.chars().skip(n - 1400).collect();
+        format!("{head}\n[... cut ...]\n{tail}")
+    } else {
+        t.to_string()
+    };
+    Some(format!(
+        "(Before you were stopped, `{cmd}` had already finished. Its result:\n{body}\n)"
+    ))
 }
 
 /// Resolves when the agent no longer waits for the tool call's answer.
@@ -2200,7 +2761,36 @@ pub fn short_model(m: &str) -> String {
 
 #[cfg(test)]
 mod short_model_tests {
-    use super::{greeting, looks_like_request, short_model};
+    use super::{finished_run, greeting, looks_like_request, short_model};
+    use crate::tools::ToolReply;
+    use serde_json::json;
+
+    #[test]
+    fn a_finished_run_is_carried() {
+        let a = json!({"command": "ls -la build"});
+        let r = ToolReply::ok("a.o\nb.o\n[exit 0, 0.1s]");
+        let c = finished_run("run", &a, &r).unwrap();
+        assert!(c.starts_with("(Before you were stopped, `ls -la build` had already finished."));
+        assert!(c.contains("a.o\nb.o\n[exit 0, 0.1s]"));
+        // Not run: nothing to carry.
+        assert!(finished_run("run", &a, &ToolReply::ok("The user chose not to run this command.")).is_none());
+        assert!(finished_run("ask_user", &a, &r).is_none());
+        assert!(finished_run("run", &a, &ToolReply::err("[exit 0]")).is_none());
+        // An applied edit is carried; a refused one is not.
+        let e = finished_run("edit_file", &a, &ToolReply::ok("Applied: ~/x.txt, 1 line added, 0 removed.")).unwrap();
+        assert!(e.contains("your edit_file call had already finished: Applied: ~/x.txt"), "{e}");
+        assert!(finished_run("edit_file", &a, &ToolReply::ok("The user chose not to apply this edit")).is_none());
+        let long = format!("{}\n[exit 1, 2.0s]", "x".repeat(5000));
+        let c = finished_run("suggest_command", &a, &ToolReply::ok(long)).unwrap();
+        assert!(c.len() < 2300 && c.contains("[... cut ...]") && c.contains("[exit 1, 2.0s]"));
+    }
+
+    #[test]
+    fn skipping_a_question_ends_it() {
+        assert!(super::SKIPPED.contains("Do not ask it again in any form"));
+        assert!(super::SKIPPED.contains("nothing was changed"));
+        assert!(!super::SKIPPED.contains("ask in a different way"));
+    }
 
     #[test]
     fn names() {
@@ -2225,10 +2815,12 @@ mod short_model_tests {
 
     #[test]
     fn requests_are_not_names() {
-        for t in ["how do I flush dns", "flush dns?", "find big files in downloads now", "Show disk"] {
+        for t in ["how do I flush dns", "flush dns?", "find big files in downloads now", "Show disk",
+                  "who am i", "whoami", "whats my ip", "what's my ip", "tell me a joke", "install jq",
+                  "update brew", "open finder", "get my ip", "search logs", "set a timer", "give me space"] {
             assert!(looks_like_request(t), "{t}");
         }
-        for t in ["Chase", "Sam", "Mary Ann", "Dr. Who"] {
+        for t in ["Chase", "Sam", "Mary Ann", "Dr. Who", "Getty", "Opal", "Tellis"] {
             assert!(!looks_like_request(t), "{t}");
         }
     }

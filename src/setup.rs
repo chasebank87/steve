@@ -2,10 +2,16 @@
 //! writing the choice back to config.toml.
 //!
 //! Each login check is the CLI's own non-interactive status command (see "Login
-//! checks" in .scratch/steve/spec.md), run in parallel with a 3 s limit, stdin closed,
+//! checks" in .scratch/steve/spec.md), run in parallel with an 8 s limit, stdin closed,
 //! NO_OPEN_BROWSER set and BROWSER pointing at /usr/bin/false. Only the verdict is
 //! kept: the output (which can hold an account email) is parsed and dropped, never
 //! printed or stored. No check sends a model request.
+//!
+//! On a busy Mac a Node CLI can take longer than that. When a check times out or
+//! cannot start, steve looks for the CLI's login without reading it: whether its
+//! credentials file exists, or whether its keychain item exists
+//! (`security find-generic-password -s <service>`, without -w or -g, so no secret is
+//! printed). Found: "probably logged in".
 
 use crate::agent::{ALL, Kind, clean_env};
 use crate::config::Config;
@@ -14,8 +20,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-/// How long one status command or model listing may take.
-pub const LIMIT: Duration = Duration::from_secs(3);
+/// How long one status command or model listing may take. Normally well under a
+/// second; a heavily loaded Mac (load average 40+) has taken more than 3 s.
+pub const LIMIT: Duration = Duration::from_secs(8);
+
+/// How long the existence check behind a slow status check may take.
+pub const FALLBACK_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Login {
@@ -23,6 +33,9 @@ pub enum Login {
     No,
     /// The check could not tell (no answer in time, an output steve does not know).
     Unknown(String),
+    /// The status check did not answer, but the CLI's login exists (a credentials file
+    /// or keychain item; never read). The text says what was found.
+    Probably(String),
 }
 
 #[derive(Clone, Debug)]
@@ -41,7 +54,7 @@ impl Found {
         self.path.is_some()
     }
     pub fn logged_in(&self) -> bool {
-        self.login == Some(Login::Yes)
+        matches!(self.login, Some(Login::Yes | Login::Probably(_)))
     }
     pub fn status(&self) -> &'static str {
         match &self.login {
@@ -50,6 +63,7 @@ impl Found {
             Some(Login::No) if self.kind == Kind::Opencode => "free tier only",
             Some(Login::No) => "not logged in",
             Some(Login::Unknown(_)) => "status unknown",
+            Some(Login::Probably(_)) => "probably logged in",
         }
     }
     pub fn login_cmd(&self) -> String {
@@ -289,7 +303,10 @@ async fn check(k: Kind, model: String) -> Found {
         None => None,
         Some(p) => Some(match run(p, &status_args(k, &model), LIMIT).await {
             Ok(o) => parse_login(k, o.code, &o.out, &o.err),
-            Err(e) => Login::Unknown(e),
+            Err(e) => match login_exists(k).await {
+                Some(found) => Login::Probably(format!("slow check ({e}); {found}")),
+                None => Login::Unknown(e),
+            },
         }),
     };
     Found {
@@ -299,6 +316,54 @@ async fn check(k: Kind, model: String) -> Found {
         model,
         took: t0.elapsed(),
     }
+}
+
+/// Where a CLI keeps its login: credentials files and a macOS keychain service. Only
+/// existence is checked; nothing is read. Service names as observed on macOS,
+/// 2026-12-11: Claude Code stores "Claude Code-credentials", cursor-agent
+/// "cursor-access-token". CLIs without a known place return nothing.
+pub fn login_places(k: Kind, home: &Path) -> (Vec<PathBuf>, Option<&'static str>) {
+    match k {
+        Kind::Claude => {
+            let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"));
+            (vec![dir.join(".credentials.json")], Some("Claude Code-credentials"))
+        }
+        Kind::Cursor => (vec![], Some("cursor-access-token")),
+        Kind::Codex => {
+            let dir = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"));
+            (vec![dir.join("auth.json")], None)
+        }
+        _ => (vec![], None),
+    }
+}
+
+/// The `security` binary for the keychain check: STEVE_SECURITY (a path, or `off`),
+/// else /usr/bin/security. Tests point it at a fake so they never touch a keychain.
+fn security_exe() -> Option<PathBuf> {
+    match std::env::var("STEVE_SECURITY") {
+        Ok(v) if v.trim().is_empty() || v.trim() == "off" => None,
+        Ok(v) => Some(PathBuf::from(v.trim())),
+        Err(_) => Some(PathBuf::from("/usr/bin/security")),
+    }
+    .filter(|p| p.is_file())
+}
+
+/// Whether the CLI's login exists, without reading it: what was found, or None.
+pub async fn login_exists(k: Kind) -> Option<String> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let (files, service) = login_places(k, &home);
+    if let Some(f) = files.iter().find(|f| f.is_file()) {
+        return Some(format!("{} exists", tilde(f)));
+    }
+    let service = service?;
+    // No -w or -g: security prints only the item's attributes, which are dropped.
+    let args: Vec<String> = ["find-generic-password", "-s", service].map(String::from).to_vec();
+    let o = run(&security_exe()?, &args, FALLBACK_LIMIT).await.ok()?;
+    (o.code == Some(0)).then(|| "its login is in the keychain".to_string())
 }
 
 /// Check every agent at once.
@@ -349,6 +414,11 @@ pub fn warning(f: &Found) -> Option<String> {
             redact(why),
             f.login_cmd()
         )),
+        Some(Login::Probably(why)) => Some(format!(
+            "{name} is probably logged in: {}; if it fails, try {}",
+            redact(why),
+            f.login_cmd()
+        )),
         _ => None,
     }
 }
@@ -385,6 +455,7 @@ pub fn table(found: &[Found]) -> String {
             Some(Login::No) if f.kind == Kind::Opencode => "no (free tier)".into(),
             Some(Login::No) => "no".into(),
             Some(Login::Unknown(_)) => "unknown".into(),
+            Some(Login::Probably(_)) => "probably".into(),
         };
         let next = match &f.login {
             None => format!("install: {}", install_hint(f.kind)),
@@ -394,6 +465,7 @@ pub fn table(found: &[Found]) -> String {
             }
             Some(Login::No) => format!("run: {}", f.login_cmd()),
             Some(Login::Unknown(why)) => format!("{why}; try: {}", f.login_cmd()),
+            Some(Login::Probably(why)) => format!("{why}; if it fails: {}", f.login_cmd()),
         };
         let took = if f.installed() {
             format!("{:.2}s", f.took.as_secs_f64())

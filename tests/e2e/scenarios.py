@@ -69,6 +69,8 @@ cd {q(TMP)}
         with open(os.path.join(xdg, "steve", "config.toml"), "w") as f:
             f.write('agent = "claude"\n\n[agents.claude]\nmodel = "claude-haiku-5-5"\neffort = "low"\n')
         env["XDG_CONFIG_HOME"] = xdg
+    # Never the user's keychain: setup's slow-check fallback asks `security`.
+    env["STEVE_SECURITY"] = "off"
     if "STEVE_ATUIN" not in (extra_env or {}):
         # Never the user's real Atuin: commands steve runs would land in their history.
         env["STEVE_ATUIN"] = fake_atuin()[0]

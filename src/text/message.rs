@@ -62,13 +62,15 @@ pub fn msg_width(cols: Option<u16>) -> usize {
 }
 
 // Escape sequences, controls (tab becomes spaces later) and bidi/invisible marks.
-// ZWJ and ZWNJ (U+200C-D) stay: emoji sequences and Persian/Indic text need them.
+// ZWJ and ZWNJ (U+200C-D) stay: emoji sequences and Persian/Indic text need them, and
+// so do the emoji variation selectors (U+FE00-FE0F). Tag characters (U+E0000-E007F),
+// which can smuggle hidden text, go.
 static ESC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]?")
         .unwrap()
 });
 static BAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{200b}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{feff}]")
+    Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{200b}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{feff}\u{034f}\u{061c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180e}\u{3164}\u{ffa0}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]")
         .unwrap()
 });
 

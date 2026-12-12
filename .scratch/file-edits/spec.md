@@ -1,6 +1,6 @@
 # File edits with a git-style diff
 
-Status: ready-for-agent
+Status: done (v0.1.5, except "Later")
 
 The user wants to see changes to a file in a git diff style whenever steve edits one.
 Today steve has no edit tool: the agent changes files through `run` (`sed -i`, `>`,
@@ -64,3 +64,76 @@ mode kept, changed-on-disk refusal and undo. Fake-claude regress scenarios for
 approve, refuse with reason, yes-to-all, `/undo`.
 
 ## Comments
+
+- 2026-12-11 (v0.1.5, part 3): done, except the "Later" item. Decisions and details:
+  - Code: `src/edit.rs` (plans, refusals, atomic write, changed-on-disk check, backups,
+    undo), `src/text/diff.rs` (the diff layout, using the `similar` crate), and
+    `tool_edit`, `approve_edit` and `undo_cmd` in `src/ui/app.rs`. Both tools are in
+    `tools::NAMES`, so claude's `--allowedTools`, the `steve mcp` relay, codex's
+    up-front approval and the ACP and pi checks all include them.
+  - Both tools take a `why` as well, shown as the note above the diff, like `run`.
+  - Edits in one `edit_file` call apply in order, each to the text the ones before it
+    left. Zero matches, several matches, an empty `old`, `old` equal to `new`, and a
+    result equal to the file each give the agent an error that says what to do next.
+  - Yes to all edits (a) is separate from yes to all for commands, and neither turns
+    on the other. Switching the agent turns both off. Refusals and the changed-on-disk
+    check still apply under yes to all edits.
+  - Long diffs: a diff over 30 rows, or one taller than the screen, goes to scrollback
+    whole before the question, so the user never approves rows they could not see. The
+    live box then shows the first hunks and `┄ N more lines ┄ (the whole diff is
+    above)`, and the record afterwards is one line. Under yes to all edits the record
+    is the box collapsed to 30 rows.
+  - Refusals use the same list claude may not read (claude::secret_reads), with
+    symlinks and linked folders resolved first. Binary means a NUL byte or invalid
+    UTF-8. A new file in a missing folder is refused, so steve never makes folders
+    the user did not see.
+  - Changed on disk: steve compares the whole contents (at most 1 MB) at apply time with
+    what the diff was made from, which is stricter than mtime and size.
+  - Writing: steve writes a temp file in the same folder, syncs it, renames it and
+    syncs the folder. The file keeps its mode, and its owner through fchown. A file with
+    other hard links, or one whose owner steve cannot set, is written in place so the
+    links and owner stay.
+  - Backups: `<shell state folder>/edits/NNNNNN.json` and `.old`, mode 600 in a 700
+    folder, the last 20. Without the plugin they go to steve's own state folder.
+    `/undo` shows the change from the current file back to the backup, asks, writes it
+    with the same checks, and drops that backup, so a second `/undo` goes one edit
+    further back. Undoing a file steve created removes it. The agent's next message
+    says the user undid the edit.
+  - Display: control characters show as ^X and invisible marks as <U+XXXX>; a tab is
+    4 spaces. A changed last line without a newline gets a dim `\ no newline at end
+    of file` row. Changed words in a line pair are in reverse video (pairs of up to 8
+    lines that share at least half their words).
+  - Atuin gets `edit <path>` with the note as its intent, only for an applied edit.
+  - Not done: the "Later" item (`git diff --stat` after an approved run). CRLF files
+    show without the `\r`, so a change of line endings alone shows as an identical
+    line pair.
+  - Tests: unit tests in `src/text/diff.rs` (hunks, gutter, widths, wide characters,
+    escapes, new file, long-diff collapse, missing newline, word marks, long paths) and
+    `src/edit.rs` (zero or many matches, refusals including linked folders, atomic
+    write keeping the mode, symlinks and hard links, changed on disk, backups and undo).
+    Regress r37 approve, r38 refuse with a reason, r39 yes to all edits (commands still
+    ask), r40 `/undo` twice, r41 secret, binary and folder refusals, r42 changed on
+    disk, r43 the screens at 80 and 140 columns.
+- 2026-12-11, review fixes:
+  - `/undo` checks the file a backup names like any edit path, so a planted backup
+    record cannot write a secret file. steve's own config and state folders are
+    refused too.
+  - `apply` checks the path again just before writing, in case a folder was swapped
+    for a link while the box was open.
+  - A write that fails removes its backup, so the next `/undo` reaches the edit
+    before. The footer gives the reason first ("permission denied; could not write
+    …").
+  - A path through a linked folder gets the "↪ follows the link" row (macOS's own
+    /private links excepted), with the target cut in the middle. Backups keep the
+    edit's `link` flag for `/undo`.
+  - Whitespace-only changes are visible: in changed lines a tab shows as `→` and
+    trailing spaces as `·`, and the whitespace marks stay. No-break and other unusual
+    spaces, Unicode tag characters, Hangul fillers, U+061C and variation selectors
+    show as `<U+…>`.
+  - In files whose lines all end in CRLF, edits keep CRLF, so no mixed endings.
+  - The diff's row count uses the width under the note's hook. The scrollback record
+    is always the whole box, under yes to all edits too.
+  - Still open: a change of line endings alone shows as identical lines, and the
+    "Later" item is not done.
+  - Tests: `review_fixes` in `src/edit.rs`, and `whitespace_only_changes_are_visible`
+    and `hidden_text_is_shown` in `src/text/diff.rs`.

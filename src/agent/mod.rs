@@ -97,7 +97,6 @@ pub struct SessionOpts {
     pub run_dir: PathBuf,
     pub mcp: McpLaunch,
     pub tools: ToolTx,
-    pub atuin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

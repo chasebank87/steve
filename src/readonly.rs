@@ -34,14 +34,303 @@ fn safe_redirect(w: &str) -> bool {
     SAFE_REDIRECTS.contains(&w)
 }
 
+/// Dotfiles and dot-folders under home that hold credentials. The classifier asks
+/// before a command reads them, and claude's and cursor's own Read tools are denied
+/// them (agent::claude::secret_reads() is built from this list).
+pub const SECRET_DOTFILES: &[&str] = &[
+    "env", "ssh", "aws", "gnupg", "netrc", "npmrc", "pypirc", "docker", "kube", "azure", "pgpass",
+    "my.cnf", "git-credentials",
+];
+
+/// Shell history files: they hold whatever the user once typed, secrets included.
+/// The agent reads history through history_search, which hides them.
+pub const HISTORY_FILES: &[&str] = &[".zsh_history", ".bash_history", ".histfile", ".local/share/atuin"];
+
+/// Other places under home that hold logins: credential folders, and the agent CLIs'
+/// own login files (codex, pi, gemini, claude). Relative to home.
+pub const SECRET_PLACES: &[&str] = &[
+    ".config/gh",
+    ".config/hub",
+    ".config/gcloud",
+    ".config/atuin",
+    ".config/op",
+    ".codex/auth.json",
+    ".pi/agent/auth.json",
+    ".gemini",
+    ".claude.json",
+    ".claude/.credentials.json",
+    "Library/Keychains",
+    "Library/Cookies",
+];
+
+/// File names that hold credentials wherever they are, with or without the leading
+/// dot (a dotfiles folder keeps `netrc` behind a ~/.netrc link).
+pub const SECRET_NAMES: &[&str] = &[
+    "netrc",
+    "npmrc",
+    "pypirc",
+    "pgpass",
+    "git-credentials",
+    "my.cnf",
+    "auth.json",
+    "oauth_creds.json",
+];
+
+/// The home folder as given and with its links followed, lower case, no trailing /.
+fn homes() -> Vec<String> {
+    let h = home_dir();
+    if h.is_empty() {
+        return vec![];
+    }
+    let mut v = vec![h.to_lowercase()];
+    if let Ok(c) = std::fs::canonicalize(&h) {
+        let c = c.to_string_lossy().trim_end_matches('/').to_lowercase();
+        if c != v[0] {
+            v.push(c);
+        }
+    }
+    v
+}
+
+/// Why an absolute path is a secret file or folder (credentials, keys, logins, shell
+/// history), or None. Judged on the path's text only; see `path_secret` for links.
+/// The one list behind the classifier, claude's and cursor's Read deny list and the
+/// files steve never edits.
+pub fn secret_place(path: &str) -> Option<&'static str> {
+    let s = path.to_lowercase();
+    let mut rel = s.as_str();
+    for h in homes() {
+        if let Some(r) = s.strip_prefix(&format!("{h}/")) {
+            rel = r;
+            break;
+        }
+        if s == h {
+            rel = "";
+            break;
+        }
+    }
+    let rel = rel.to_string();
+    let parts: Vec<&str> = s.split('/').filter(|x| !x.is_empty()).collect();
+    let name = parts.last().copied().unwrap_or("");
+    for part in &parts {
+        if part.starts_with(".env") {
+            return Some("an .env file (credentials)");
+        }
+        if let Some(d) = part.strip_prefix('.')
+            && SECRET_DOTFILES.contains(&d)
+        {
+            return Some("a credentials file or folder");
+        }
+    }
+    let under = |p: &str| {
+        let p = p.to_lowercase();
+        rel == p || rel.starts_with(&format!("{p}/"))
+    };
+    if HISTORY_FILES.iter().any(|h| under(h)) || name.ends_with("_history") || name == ".histfile" {
+        return Some("shell history");
+    }
+    if name == "history.db" && parts.iter().any(|p| p.contains("atuin")) {
+        return Some("shell history");
+    }
+    if SECRET_PLACES.iter().any(|p| under(p)) {
+        return Some("a login or credentials file");
+    }
+    let bare = name.strip_prefix('.').unwrap_or(name);
+    if SECRET_NAMES.contains(&bare) || name.starts_with("oauth_creds") {
+        return Some("a credentials file");
+    }
+    if name == "hosts.yml" && parts.len() >= 2 && parts[parts.len() - 2] == "gh" {
+        return Some("a login file");
+    }
+    for ext in [".pem", ".key", ".p12", ".pfx"] {
+        if name.ends_with(ext) {
+            return Some("a key or certificate");
+        }
+    }
+    for k in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] {
+        if name.starts_with(k) {
+            return Some("an SSH key");
+        }
+    }
+    if name.contains("credentials") || name.contains("kubeconfig") {
+        return Some("a credentials file");
+    }
+    None
+}
+
+/// An absolute path with every link on the way followed (a new file: its folder's).
+pub fn real_path(p: &str) -> Option<String> {
+    let path = std::path::Path::new(p);
+    match std::fs::canonicalize(path) {
+        Ok(c) => Some(c.to_string_lossy().into_owned()),
+        Err(_) => {
+            let dir = std::fs::canonicalize(path.parent()?).ok()?;
+            Some(dir.join(path.file_name()?).to_string_lossy().into_owned())
+        }
+    }
+}
+
+/// A secret place by its text or by where its links lead.
+pub fn path_secret(p: &str) -> bool {
+    secret_place(p).is_some() || real_path(p).is_some_and(|r| secret_place(&r).is_some())
+}
+
+/// Every path an absolute glob matches, the way zsh expands it (hidden names only
+/// when the pattern part starts with a dot). Err: why it cannot be checked, or that
+/// a `**` covers credentials.
+fn expand_glob(pat: &str, cap: usize) -> Result<Vec<String>, &'static str> {
+    let mut cur: Vec<String> = vec![String::new()];
+    for part in pat.split('/').filter(|x| !x.is_empty()) {
+        let mut next = vec![];
+        if !GLOB.is_match(part) {
+            for c in &cur {
+                next.push(format!("{c}/{part}"));
+            }
+        } else if part.contains("**") {
+            // Recursive: every folder below, checked by walking.
+            for c in &cur {
+                let base = if c.is_empty() { "/".to_string() } else { c.clone() };
+                if secret_inside(&base, false) {
+                    return Err("may read secrets");
+                }
+                next.push(c.clone());
+            }
+        } else {
+            let re = glob_re(part).ok_or("a glob steve cannot check")?;
+            for c in &cur {
+                let base = if c.is_empty() { "/".to_string() } else { c.clone() };
+                let Ok(rd) = std::fs::read_dir(&base) else { continue };
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n.starts_with('.') && !part.starts_with('.') {
+                        continue;
+                    }
+                    if re.is_match(&n) {
+                        next.push(format!("{c}/{n}"));
+                        if next.len() > cap {
+                            return Err("glob matches too many files to check");
+                        }
+                    }
+                }
+            }
+        }
+        cur = next;
+    }
+    Ok(cur)
+}
+
+/// A zsh glob part (*, ? and [...]) as an anchored regex.
+fn glob_re(part: &str) -> Option<Regex> {
+    let mut r = String::from("^");
+    let cs: Vec<char> = part.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        match cs[i] {
+            '*' => r.push_str(".*"),
+            '?' => r.push('.'),
+            '[' => {
+                let end = cs[i + 1..].iter().position(|c| *c == ']').map(|p| p + i + 1);
+                match end {
+                    Some(e) if e > i + 1 => {
+                        let mut body: String = cs[i + 1..e].iter().collect();
+                        if let Some(b) = body.strip_prefix('!') {
+                            body = format!("^{b}");
+                        }
+                        r.push('[');
+                        r.push_str(&body.replace('\\', "\\\\").replace('[', "\\["));
+                        r.push(']');
+                        i = e;
+                    }
+                    _ => r.push_str("\\["),
+                }
+            }
+            c => r.push_str(&regex::escape(&c.to_string())),
+        }
+        i += 1;
+    }
+    r.push('$');
+    Regex::new(&r).ok()
+}
+
+/// Folders a recursive search skips over in `secret_inside` (no credentials there,
+/// and they can be huge).
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".build", "DerivedData"];
+
+/// A folder holds secrets somewhere below it: one of the home folder's secret places,
+/// or a file a bounded walk finds (links are judged by where they lead). Over the
+/// bound, it does not know and says no.
+pub fn secret_inside(dir: &str, skip_hidden: bool) -> bool {
+    let Some(real) = real_path(dir) else { return false };
+    let real_l = real.trim_end_matches('/').to_lowercase();
+    let pre = format!("{real_l}/");
+    let h = home_dir();
+    if !h.is_empty() {
+        let places = SECRET_DOTFILES
+            .iter()
+            .map(|d| format!(".{d}"))
+            .chain(SECRET_PLACES.iter().map(|s| s.to_string()))
+            .chain(HISTORY_FILES.iter().map(|s| s.to_string()));
+        for p in places {
+            let full = format!("{h}/{p}");
+            if !std::path::Path::new(&full).exists() {
+                continue;
+            }
+            let fr = real_path(&full).unwrap_or(full).to_lowercase();
+            if fr.starts_with(&pre) || fr == real_l {
+                return true;
+            }
+        }
+    }
+    let mut stack = vec![(std::path::PathBuf::from(&real), 0usize)];
+    let mut seen = 0usize;
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 3000 {
+                return false;
+            }
+            let n = e.file_name().to_string_lossy().into_owned();
+            if skip_hidden && n.starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            let ps = p.to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                if path_secret(&ps) {
+                    return true;
+                }
+                continue;
+            }
+            if secret_place(&ps).is_some() {
+                return true;
+            }
+            if ft.is_dir() && depth < 8 && !SKIP_DIRS.contains(&n.as_str()) {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    false
+}
+
 /// A word that may reach secrets needs approval when the command reads file contents.
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    let dots = SECRET_DOTFILES
+        .iter()
+        .map(|d| regex::escape(d))
+        .collect::<Vec<_>>()
+        .join("|");
     Regex::new(
         &[
-            r"\.(env|ssh|aws|gnupg|netrc|npmrc|pypirc|docker|kube|azure|pgpass|my\.cnf|git-credentials)",
+            format!(r"\.({dots})").as_str(),
+            r"_history\b|\.histfile|atuin/history\.db|history\.db",
             r"\.(pem|key|p12|pfx)\b",
             r"id_(rsa|ed25519|ecdsa|dsa)",
-            r"\.config/(gh|hub|gcloud)\b",
+            r"\.config/(gh|hub|gcloud|op)\b",
+            r"\.(codex|pi/agent)(/auth\.json|/?$)|\.gemini\b|\.claude(\.json|/\.credentials)",
+            r"(^|/)\.?(netrc|npmrc|pypirc|pgpass|git-credentials)$",
+            r"\bauth\.json\b|oauth_creds",
             r"atuin/(key|session)",
             "kubeconfig",
             "cookies",
@@ -66,7 +355,7 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 /// Control characters, and invisible or direction-changing ones that could make the
 /// command shown to the user differ from the one that runs.
 pub static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{00ad}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{feff}]").unwrap()
+    Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{00ad}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{feff}\u{034f}\u{061c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{3164}\u{fe00}-\u{fe0f}\u{ffa0}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}\u{00a0}\u{2000}-\u{200a}\u{202f}\u{205f}\u{3000}]").unwrap()
 });
 
 struct Tok {
@@ -213,6 +502,17 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '{' {
+            // A bare {} word (find -exec … {} +) is literal in zsh.
+            if s.get(i + 1) == Some(&'}')
+                && !has
+                && s.get(i + 2).is_none_or(|x| x.is_whitespace() || ";|&".contains(*x))
+            {
+                cur.push_str("{}");
+                raw.push_str("{}");
+                has = true;
+                i += 2;
+                continue;
+            }
             // A plain {a,b} list is allowed; classify() checks every expansion.
             let r = rest(i);
             let Some(m) = BRACE_LIST.find(&r) else {
@@ -377,6 +677,7 @@ const COMMANDS: &[&str] = &[
     "log",
     "git",
     "zprint",
+    "atuin",
 ];
 
 /// Commands that only print names, sizes or metadata, never file contents. The
@@ -541,6 +842,17 @@ fn search(name: &str, a: &[String], dirs: &[String]) -> Option<String> {
     if ops.iter().any(|w| covers_home(w, dirs)) || (ops.len() <= 1 && covers_home(".", dirs)) {
         return Some("recursive search over the home folder".into());
     }
+    // A folder it searches holds credentials (rg skips hidden files by default).
+    let mut places: Vec<String> = ops.iter().flat_map(|w| at(dirs, w)).collect();
+    if ops.len() <= 1 {
+        places.extend(at(dirs, "."));
+    }
+    if places
+        .iter()
+        .any(|p| std::path::Path::new(p).is_dir() && secret_inside(p, name == "rg"))
+    {
+        return Some("recursive search over a folder that holds credentials".into());
+    }
     None
 }
 
@@ -568,7 +880,7 @@ rx!(DISKUTIL, r"^(list|info|activity)$");
 rx!(APFS, r"^(list|listSnapshots|listVolumeGroups)$");
 rx!(
     TMUTIL,
-    r"^(listlocalsnapshots|listlocalsnapshotdates|listbackups|destinationinfo|status|latestbackup|machinedirectory|isexcluded|version|uniquesize|compare)$"
+    r"^(listlocalsnapshots|listlocalsnapshotdates|listbackups|destinationinfo|status|currentphase|latestbackup|machinedirectory|isexcluded|version|uniquesize|compare)$"
 );
 rx!(
     BREW_GLOBAL,
@@ -681,9 +993,9 @@ fn check(name: &str, a: &[String], dirs: &[String]) -> Option<String> {
             if sub == "apfs" && APFS.is_match(a.get(1).map(String::as_str).unwrap_or("")) {
                 return None;
             }
-            s("diskutil changes disks")
+            Some(format!("diskutil {} is not on the read-only list", word(sub)))
         }
-        "tmutil" => (!TMUTIL.is_match(sub)).then(|| "tmutil changes backups".into()),
+        "tmutil" => (!TMUTIL.is_match(sub)).then(|| format!("tmutil {} is not on the read-only list", word(sub))),
         "brew" => {
             let verb = a
                 .iter()
@@ -697,7 +1009,16 @@ fn check(name: &str, a: &[String], dirs: &[String]) -> Option<String> {
             if BREW_CLEAN.is_match(verb) && any(a, &DRY) {
                 return None;
             }
-            s("brew changes packages")
+            if verb == "services" {
+                // brew services [list|info …]; start, stop, restart, run, kill and
+                // cleanup change services.
+                let rest: Vec<&String> = a.iter().skip_while(|x| *x != "services").skip(1).filter(|x| !x.starts_with('-')).collect();
+                if rest.first().is_none_or(|x| *x == "list" || *x == "info") {
+                    return None;
+                }
+                return Some(format!("brew services {} changes services", word(rest[0])));
+            }
+            Some(format!("brew {} is not on the read-only list", word(verb)))
         }
         "defaults" => {
             let v = if sub == "-currentHost" {
@@ -707,7 +1028,7 @@ fn check(name: &str, a: &[String], dirs: &[String]) -> Option<String> {
             };
             (!DEFAULTS.is_match(v)).then(|| "defaults write".into())
         }
-        "launchctl" => (sub != "list").then(|| "launchctl changes services".into()),
+        "launchctl" => (sub != "list").then(|| format!("launchctl {} is not on the read-only list", word(sub))),
         "command" => (!COMMAND_V.is_match(sub)).then(|| "command runs another command".into()),
         "xattr" => a
             .iter()
@@ -743,9 +1064,68 @@ fn check(name: &str, a: &[String], dirs: &[String]) -> Option<String> {
                 s("mdutil changes indexing")
             }
         }
-        "log" => (sub != "show").then(|| "log".into()),
+        // steve disables zsh's `log` builtin (run::PRELUDE), so this is /usr/bin/log.
+        "log" if sub != "show" => Some(format!("log {} is not on the read-only list", word(sub))),
+        "log" => {
+            let bounded = a
+                .iter()
+                .any(|x| ["--last", "--start"].contains(&x.split('=').next().unwrap_or("")));
+            (!bounded).then(|| "log show without --last reads the whole log".into())
+        }
         "git" => git(a),
+        "atuin" => atuin(a),
         _ => None,
+    }
+}
+
+/// A word for a reason line: at most 24 characters.
+fn word(w: &str) -> String {
+    if w.is_empty() {
+        return "with no command".into();
+    }
+    let t: String = w.chars().take(24).collect();
+    if t.len() < w.len() { format!("{t}…") } else { t }
+}
+
+/// `<tool> --help` and, for tools with subcommands, `<tool> <sub> --help` or `-h`:
+/// they only print usage. For other tools -h means something else (ls -h, du -h).
+fn help_only(name: &str, a: &[String]) -> bool {
+    match a {
+        [h] if h == "--help" => true,
+        [sub, h] if SUBCOMMAND_TOOLS.contains(&name)
+            && (h == "--help" || h == "-h")
+            && !sub.starts_with('-') =>
+        {
+            true
+        }
+        [h] if h == "-h" && SUBCOMMAND_TOOLS.contains(&name) => true,
+        _ => false,
+    }
+}
+
+/// Tools whose `<sub> --help` prints that subcommand's usage and does nothing else.
+const SUBCOMMAND_TOOLS: &[&str] = &["git", "brew", "atuin"];
+
+static ATUIN_WRITE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(--delete|--delete-it-all|--interactive|--keymap-mode)(=|$)|^-[a-zA-Z]*i"));
+
+/// Atuin: stats and the history listing commands only print. `atuin search` prints
+/// the history unmasked, so it asks: history_search shows the same with secrets hidden.
+fn atuin(a: &[String]) -> Option<String> {
+    let sub = a.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "--version" | "-V" if a.len() == 1 => None,
+        "stats" => None,
+        "search" => Some(if any(a, &ATUIN_WRITE) {
+            "atuin search can delete history".into()
+        } else {
+            "atuin search shows history unmasked; history_search hides secrets".into()
+        }),
+        "history" => match a.get(1).map(String::as_str) {
+            Some("list" | "last") => Some("atuin history shows history unmasked; history_search hides secrets".into()),
+            _ => Some(format!("atuin history {} asks first", word(a.get(1).map(String::as_str).unwrap_or("")))),
+        },
+        _ => Some(format!("atuin {} asks first", word(sub))),
     }
 }
 
@@ -807,11 +1187,41 @@ fn git(a: &[String]) -> Option<String> {
                 )
             }
         }
-        "log" => {
-            if any(rest, &GIT_SIG) {
-                return Some("git log signature check".into());
+        "log" => git_log(rest),
+        // reflog [show|list|exists] [log options] [ref]; expire, delete, drop and
+        // write change the reflog.
+        "reflog" => match rest.iter().find(|x| !x.starts_with('-')).map(String::as_str) {
+            Some(w @ ("expire" | "delete" | "drop" | "write")) => Some(format!("git reflog {w}")),
+            _ => git_log(rest.iter().filter(|x| !matches!(x.as_str(), "show" | "list" | "exists")).cloned().collect::<Vec<_>>().as_slice()),
+        },
+        "worktree" => {
+            if rest.first().map(String::as_str) == Some("list") {
+                only(&rest[1..], "vz", "", &["porcelain", "verbose", "expire="])
+                    .or_else(|| (!operands(&rest[1..]).is_empty()).then(|| "git worktree list with arguments".into()))
+            } else {
+                Some("git worktree changes worktrees".into())
             }
-            only(
+        }
+        "stash" => {
+            if rest.first().map(String::as_str) == Some("list") {
+                git_log(&rest[1..])
+            } else {
+                Some("git stash changes the working tree".into())
+            }
+        }
+        _ => Some(format!(
+            "git {} asks first",
+            if v.is_empty() { "with no command" } else { v }
+        )),
+    }
+}
+
+/// git log's options: only ones that print, never run a program or check signatures.
+fn git_log(rest: &[String]) -> Option<String> {
+    if any(rest, &GIT_SIG) {
+        return Some("git log signature check".into());
+    }
+    only(
                 rest,
                 "n0123456789",
                 "",
@@ -839,13 +1249,7 @@ fn git(a: &[String]) -> Option<String> {
                     "date=",
                     "skip=",
                 ],
-            )
-        }
-        _ => Some(format!(
-            "git {} asks first",
-            if v.is_empty() { "with no command" } else { v }
-        )),
-    }
+    )
 }
 
 static BRACE: LazyLock<Regex> = LazyLock::new(|| re(r"\{([^{}]*,[^{}]*)\}"));
@@ -963,7 +1367,33 @@ pub fn classify_in(command: &str, cwd: &str) -> Verdict {
                 {
                     return no("glob over hidden files");
                 }
+                // Where the word leads, links followed: a link to ~/.netrc, a linked
+                // folder, a glob such as ~/.config/g?/hosts.yml.
+                let val = match w.strip_prefix('-') {
+                    Some(_) => match w.split_once('=') {
+                        Some((_, v)) => v,
+                        None => continue,
+                    },
+                    None => w.as_str(),
+                };
+                if val.is_empty() {
+                    continue;
+                }
+                for p in at(&dirs, val) {
+                    if GLOB.is_match(&p) {
+                        match expand_glob(&p, 5000) {
+                            Err(why) => return no(why),
+                            Ok(v) if v.iter().any(|x| path_secret(x)) => return no("may read secrets"),
+                            Ok(_) => {}
+                        }
+                    } else if path_secret(&p) {
+                        return no("may read secrets");
+                    }
+                }
             }
+        }
+        if help_only(&name, &args) {
+            continue;
         }
         if let Some(why) = check(&name, &args, &dirs) {
             return no(why);

@@ -16,16 +16,11 @@ use tokio::sync::mpsc;
 /// handshake: the CLI says so and falls back, and mcp_handle answers it.
 const MCP_PROTOCOL: &str = "2025-11-25";
 
-const ALLOWED_BASE: &[&str] = &[
-    "Read",
-    "Grep",
-    "Glob",
-    "mcp__atuin__atuin_history",
-    "mcp__atuin__atuin_output",
-    "mcp__atuin__atuin_output_search",
-];
+const ALLOWED_BASE: &[&str] = &["Read", "Grep", "Glob"];
 
-/// claude's own read-only tools, Atuin's lookups, and every one of steve's tools.
+/// claude's own read-only tools and every one of steve's tools. Shell history goes
+/// through steve's history tools, which hide secrets; Atuin's own MCP server is not
+/// started, because it hands back history and output unmasked.
 fn allowed() -> Vec<String> {
     ALLOWED_BASE
         .iter()
@@ -33,16 +28,50 @@ fn allowed() -> Vec<String> {
         .chain(tools::NAMES.iter().map(|n| format!("mcp__steve__{n}")))
         .collect()
 }
-/// Files no agent's own Read tool may open (claude's rule syntax; cursor uses the same).
-pub const SECRET_READS: &[&str] = &[
-    "Read(**/.env*)",
-    "Read(~/.ssh/**)",
-    "Read(~/.aws/**)",
-    "Read(~/.gnupg/**)",
-    "Read(**/*.pem)",
-    "Read(**/*.key)",
-];
+
+/// Files no agent's own Read tool may open (claude's rule syntax; cursor uses the same):
+/// every credential dotfile the read-only classifier guards (readonly::SECRET_DOTFILES),
+/// shell history, and other well-known credential files.
+pub fn secret_reads() -> Vec<String> {
+    let mut v = vec!["Read(**/.env*)".to_string()];
+    for d in crate::readonly::SECRET_DOTFILES {
+        for pat in [format!("~/.{d}"), format!("~/.{d}/**"), format!("**/.{d}"), format!("**/.{d}/**")] {
+            v.push(format!("Read({pat})"));
+        }
+    }
+    for h in crate::readonly::HISTORY_FILES.iter().chain(crate::readonly::SECRET_PLACES) {
+        v.push(format!("Read(~/{h})"));
+        v.push(format!("Read(~/{h}/**)"));
+    }
+    for n in crate::readonly::SECRET_NAMES {
+        v.push(format!("Read(**/{n})"));
+        v.push(format!("Read(**/.{n})"));
+    }
+    v.extend(
+        [
+            "**/oauth_creds*",
+            "**/gh/hosts.yml",
+            "**/*credentials*",
+            "**/*_history",
+            "**/*.pem",
+            "**/*.key",
+            "**/*.p12",
+            "**/*.pfx",
+            "**/id_rsa*",
+            "**/id_ed25519*",
+            "**/id_ecdsa*",
+            "**/id_dsa*",
+            "**/*kubeconfig*",
+        ]
+        .map(|p| format!("Read({p})")),
+    );
+    v
+}
+
 const DISALLOWED: &[&str] = &[
+    "mcp__atuin__atuin_history",
+    "mcp__atuin__atuin_output",
+    "mcp__atuin__atuin_output_search",
     "mcp__atuin__atuin_threads_search",
     "mcp__atuin__atuin_threads_list",
     "mcp__atuin__atuin_threads_read",
@@ -80,14 +109,11 @@ pub fn argv(o: &SessionOpts) -> Vec<String> {
         a.extend(["--effort".into(), o.effort.clone()]);
     }
     a.extend(["--allowedTools".into(), allowed().join(",")]);
-    let deny: Vec<&str> = SECRET_READS.iter().chain(DISALLOWED).copied().collect();
+    let deny: Vec<String> = secret_reads()
+        .into_iter()
+        .chain(DISALLOWED.iter().map(|s| s.to_string()))
+        .collect();
     a.extend(["--disallowedTools".into(), deny.join(",")]);
-    if o.atuin
-        && let Some(atuin) = crate::atuin::exe()
-    {
-        let cfg = json!({"mcpServers": {"atuin": {"type": "stdio", "command": atuin.to_string_lossy(), "args": ["mcp"], "alwaysLoad": true}}});
-        a.extend(["--mcp-config".into(), cfg.to_string()]);
-    }
     if let Some(id) = &o.resume {
         a.extend(["--resume".into(), id.clone()]);
     }
@@ -283,9 +309,7 @@ impl State {
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .filter(|t| {
-                            !allowed().iter().any(|a| a == t) && !t.starts_with("mcp__atuin__")
-                        })
+                        .filter(|t| !allowed().iter().any(|a| a == t))
                         .map(str::to_string)
                         .collect();
                     if !extra.is_empty() && !self.warned {
@@ -440,5 +464,88 @@ impl State {
             _ => {}
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> SessionOpts {
+        let (tools, _rx) = mpsc::unbounded_channel();
+        SessionOpts {
+            cwd: "/".into(),
+            system: String::new(),
+            resume: None,
+            model: "claude-haiku-5-5".into(),
+            effort: "low".into(),
+            extra_args: vec![],
+            home: "/nonexistent".into(),
+            run_dir: "/nonexistent".into(),
+            mcp: super::super::McpLaunch {
+                exe: "steve".into(),
+                sock: "s".into(),
+                token_file: "t".into(),
+            },
+            tools,
+        }
+    }
+
+    fn after<'a>(a: &'a [String], flag: &str) -> &'a str {
+        &a[a.iter().position(|x| x == flag).unwrap() + 1]
+    }
+
+    #[test]
+    fn no_raw_atuin_tools() {
+        let a = argv(&opts());
+        let allowed = after(&a, "--allowedTools");
+        for t in ["atuin_history", "atuin_output", "atuin_output_search", "mcp__atuin"] {
+            assert!(!allowed.contains(t), "{t} allowed: {allowed}");
+        }
+        for n in tools::NAMES {
+            assert!(allowed.contains(&format!("mcp__steve__{n}")), "{n}");
+        }
+        assert!(!a.iter().any(|x| x == "--mcp-config"), "Atuin's MCP server is not started");
+        let denied = after(&a, "--disallowedTools");
+        assert!(denied.contains("mcp__atuin__atuin_history") && denied.contains("mcp__atuin__atuin_output_search"));
+    }
+
+    #[test]
+    fn every_secret_file_is_denied_to_read() {
+        let deny = secret_reads();
+        for d in crate::readonly::SECRET_DOTFILES {
+            assert!(deny.contains(&format!("Read(~/.{d})")), "~/.{d}");
+            assert!(deny.contains(&format!("Read(~/.{d}/**)")), "~/.{d}/**");
+        }
+        for h in crate::readonly::HISTORY_FILES {
+            assert!(deny.contains(&format!("Read(~/{h})")), "{h}");
+        }
+        for p in crate::readonly::SECRET_PLACES {
+            assert!(deny.contains(&format!("Read(~/{p})")) && deny.contains(&format!("Read(~/{p}/**)")), "{p}");
+        }
+        for n in crate::readonly::SECRET_NAMES {
+            assert!(deny.contains(&format!("Read(**/{n})")) && deny.contains(&format!("Read(**/.{n})")), "{n}");
+        }
+        for want in [
+            "Read(~/.netrc)",
+            "Read(~/.git-credentials)",
+            "Read(~/.config/gh/**)",
+            "Read(**/*credentials*)",
+            "Read(~/.docker/**)",
+            "Read(~/.kube/**)",
+            "Read(**/.env*)",
+            "Read(~/.codex/auth.json)",
+            "Read(~/.pi/agent/auth.json)",
+            "Read(~/.gemini/**)",
+            "Read(~/.claude/.credentials.json)",
+            "Read(**/auth.json)",
+            "Read(**/netrc)",
+            "Read(**/oauth_creds*)",
+        ] {
+            assert!(deny.contains(&want.to_string()), "{want}");
+        }
+        let a = argv(&opts());
+        let denied = after(&a, "--disallowedTools");
+        assert!(deny.iter().all(|d| denied.contains(d.as_str())));
     }
 }

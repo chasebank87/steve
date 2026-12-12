@@ -3,6 +3,7 @@ pub mod agent;
 pub mod atuin;
 pub mod config;
 pub mod context;
+pub mod edit;
 pub mod mcp_server;
 pub mod memory;
 pub mod prompt;

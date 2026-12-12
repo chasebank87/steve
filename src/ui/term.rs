@@ -178,6 +178,8 @@ pub struct Screen {
     pub prompt_col: Option<u16>,
     /// Owned by a running command (raw mode off, no viewport).
     released: bool,
+    /// Keys typed while a read-only command ran, for the reply box.
+    pub typeahead: Vec<Event>,
 }
 
 fn new_term(h: u16) -> io::Result<Term> {
@@ -210,6 +212,7 @@ impl Screen {
                 pending: vec![],
                 prompt_col: None,
                 released: true,
+                typeahead: vec![],
             });
         }
         terminal::enable_raw_mode()?;
@@ -239,6 +242,7 @@ impl Screen {
             pending: vec![],
             prompt_col,
             released: false,
+            typeahead: vec![],
         })
     }
 
@@ -562,8 +566,10 @@ impl Screen {
         gap
     }
 
-    /// Take the terminal back after a command: a new viewport at the cursor.
-    pub fn reacquire(&mut self) {
+    /// Take the terminal back after a command: a new viewport at the cursor. Keys
+    /// typed meanwhile are thrown away, or with `keep` (a read-only command, which had
+    /// no terminal input) kept in `typeahead` for the reply box.
+    pub fn reacquire(&mut self, keep: bool) {
         if !self.tty || !self.released {
             return;
         }
@@ -583,7 +589,17 @@ impl Screen {
             )
         });
         self.released = false;
-        self.keys.drain();
+        if keep {
+            // The key reader is still paused: read what is queued here.
+            while event::poll(Duration::from_millis(0)).unwrap_or(false) {
+                match event::read() {
+                    Ok(ev) => self.typeahead.push(ev),
+                    Err(_) => break,
+                }
+            }
+        } else {
+            self.keys.drain();
+        }
         self.keys.resume();
     }
 

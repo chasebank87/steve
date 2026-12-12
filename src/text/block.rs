@@ -75,7 +75,7 @@ pub static ESC: LazyLock<Regex> = LazyLock::new(|| {
 static SGR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\x1b\[[0-9;:]*m$").unwrap());
 /// Controls other than tab, newline and CR, plus bidi overrides and other invisible marks.
 static BAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u{200e}\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}]")
+    Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u{200e}\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{034f}\u{061c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180e}\u{3164}\u{ffa0}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]")
         .unwrap()
 });
 
@@ -336,7 +336,7 @@ pub fn wrap(s: &str, w: usize, words: bool) -> Vec<String> {
 }
 
 static HIDDEN_CMD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{00ad}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{feff}]").unwrap()
+    Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{00ad}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{feff}\u{034f}\u{061c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{3164}\u{fe00}-\u{fe0f}\u{ffa0}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}\u{00a0}\u{2000}-\u{200a}\u{202f}\u{205f}\u{3000}]").unwrap()
 });
 
 /// One hidden character made visible: ^C, ^?, <U+200B>.
@@ -1119,9 +1119,12 @@ pub struct Exit {
     pub secs: f64,
     pub lines: usize,
     pub left: bool,
+    /// Exit 0, but a part of the pipeline or `;` chain failed.
+    pub warn: bool,
 }
 
-/// The footer: ✓ exit 0 · 25 lines · 54.1s, or ✗ in red.
+/// The footer: ✓ exit 0 · 25 lines · 54.1s, ✗ in red, or ⚠ in yellow when the command
+/// exited 0 but a part of it failed.
 pub fn exit_text(e: &Exit, st: &Style) -> String {
     let ok = e.err.is_none() && e.sig.is_none() && e.code == Some(0);
     let status = if let Some(err) = &e.err {
@@ -1136,7 +1139,9 @@ pub fn exit_text(e: &Exit, st: &Style) -> String {
                 .unwrap_or_else(|| "null".into())
         )
     };
-    let mark = if ok {
+    let mark = if ok && e.warn {
+        format!("{}⚠", st.yellow)
+    } else if ok {
         format!("{}✓", st.green)
     } else {
         format!("{}✗", st.red)
@@ -1150,6 +1155,11 @@ pub fn exit_text(e: &Exit, st: &Style) -> String {
         " · a background process is still running"
     } else {
         ""
+    };
+    let status = if ok && e.warn {
+        format!("{status} · a part failed")
+    } else {
+        status
     };
     format!(
         "{mark} {status}{}{} · {lines} · {}{left}{}",

@@ -318,3 +318,30 @@ fn save_from_two_threads_keeps_both() {
     assert_eq!(v["agents"]["codex"]["model"].as_str(), Some("gpt-6-luna"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A busy Mac: a status check that times out falls back to checking that the login
+/// exists, and says "probably".
+#[test]
+fn slow_check_falls_back_to_existence() {
+    use steve::setup::{LIMIT, login_places};
+    assert!(LIMIT >= Duration::from_secs(8), "room for a Node CLI on a loaded Mac");
+    let home = std::path::Path::new("/Users/someone");
+    let (files, svc) = login_places(Kind::Claude, home);
+    assert_eq!(svc, Some("Claude Code-credentials"));
+    assert!(files.iter().any(|f| f.ends_with(".credentials.json")));
+    assert_eq!(login_places(Kind::Cursor, home).1, Some("cursor-access-token"));
+    assert!(login_places(Kind::Codex, home).0.iter().any(|f| f.ends_with("auth.json")));
+    assert_eq!(login_places(Kind::Agy, home), (vec![], None));
+
+    let p = Login::Probably("slow check (no answer in 8 s); its login is in the keychain".into());
+    let f = found(Kind::Claude, Some(p.clone()));
+    assert!(f.logged_in(), "a probable login is a fine default row");
+    assert_eq!(f.status(), "probably logged in");
+    let w = warning(&f).unwrap();
+    assert!(w.starts_with("claude is probably logged in: slow check"), "{w}");
+    let t = table(&[f]);
+    let row = t.lines().nth(1).unwrap();
+    assert!(row.contains(" probably ") && row.contains("its login is in the keychain") && row.contains("claude auth login"), "{row}");
+    let f = vec![found(Kind::Codex, Some(Login::No)), found(Kind::Claude, Some(p))];
+    assert_eq!(default_pick(&f, Kind::Codex), Some(1));
+}

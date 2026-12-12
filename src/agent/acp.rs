@@ -66,7 +66,7 @@ fn launch(kind: Kind, o: &SessionOpts) -> Result<Launch, String> {
             std::fs::create_dir_all(&cfg).map_err(|e| e.to_string())?;
             let mut deny: Vec<String> =
                 ["Shell(*)", "Write(**)", "Delete(**)"].map(String::from).to_vec();
-            deny.extend(super::claude::SECRET_READS.iter().map(|s| s.to_string()));
+            deny.extend(super::claude::secret_reads());
             let c = json!({"version": 1, "permissions": {
                 "allow": ["Mcp(steve:*)"],
                 "deny": deny},
@@ -558,5 +558,12 @@ mod tests {
         ));
         assert!(!allowed(&json!({"kind": "execute", "title": "steve run"})));
         assert!(!allowed(&json!({"kind": "execute", "rawInput": {"server": "steve"}})));
+        // steve's file tools, which a CLI may file under "edit"; the CLI's own edits stay refused.
+        assert!(allowed(&json!({"name": "mcp__steve__edit_file", "kind": "edit"})));
+        assert!(allowed(
+            &json!({"name": "call_mcp_tool", "kind": "edit", "rawInput": {"ServerName": "steve", "ToolName": "write_file"}})
+        ));
+        assert!(!allowed(&json!({"kind": "edit", "title": "Edit steve.txt", "rawInput": {"server": "steve"}})));
+        assert!(!allowed(&json!({"name": "edit_file", "kind": "edit"})));
     }
 }

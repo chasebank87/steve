@@ -6,7 +6,9 @@ history or KV store. steve finds it through STEVE_ATUIN.
 
 FAKE_ATUIN_DELAY=<s> makes `kv list` slow; FAKE_ATUIN_FAIL=1 makes every call fail.
 
-Supports: kv set/get/list/delete, history start/end, search, stats, mcp (exits).
+Supports: kv set/get/list/delete, history start/end, search (history.json seeds a
+history for --style ndjson searches with the filters steve passes), stats, and mcp
+(atuin_output from output.json).
 """
 import json
 import os
@@ -78,13 +80,89 @@ elif args[:2] == ["history", "start"]:
 elif args[:2] == ["history", "end"]:
     pass
 elif args[:1] == ["search"]:
-    q = args[-1]
-    entries = [
-        ("2026-11-02 09:14:00", "0", "3s", "/Users/me/videos", f"ffmpeg -i in.mov -vcodec h264 out.mp4  # {q}"),
-        ("2026-11-03 10:00:00", "0", "10ms", "/Users/me", "export GITHUB_TOKEN=ghp_secretsecretsecretsecret"),
-    ]
-    sys.stdout.write("".join("\t".join(e) + "\n\0" for e in entries))
+    hist_path = os.path.join(D, "history.json")
+    if os.path.exists(hist_path):
+        # Seeded history: [{"id","timestamp","exit","command","author","agent"}], any order.
+        hist = json.load(open(hist_path))
+        words = args[args.index("--") + 1:] if "--" in args else []
+        # fulltext: every word, in any order (a word with a capital matches case)
+        q = " ".join(words)
+        def has_words(c):
+            return all((w in c) if any(ch.isupper() for ch in w) else (w.lower() in c.lower()) for w in q.split())
+        rows = [h for h in hist if has_words(h["command"])]
+        authors = [args[i + 1] for i, a in enumerate(args) if a == "--author"]
+        if authors:
+            def ok(h):
+                return any((a == "$all-user" and not h.get("agent")) or (a == "$all-agent" and h.get("agent"))
+                           or a == h.get("author") for a in authors)
+            rows = [h for h in rows if ok(h)]
+        if opt("--exit") is not None:
+            rows = [h for h in rows if str(h["exit"]) == opt("--exit")]
+        if opt("--exclude-exit") is not None:
+            rows = [h for h in rows if str(h["exit"]) != opt("--exclude-exit")]
+        if opt("--after"):
+            rows = [h for h in rows if h["timestamp"] > opt("--after")]
+        if opt("--before"):
+            rows = [h for h in rows if h["timestamp"] < opt("--before")]
+        rows.sort(key=lambda h: h["timestamp"], reverse=True)  # newest first
+        if "--include-duplicates" not in args:
+            seen, kept = set(), []
+            for h in rows:
+                if h["command"] not in seen:
+                    seen.add(h["command"])
+                    kept.append(h)
+            rows = kept
+        if "--reverse" in args:
+            rows = rows[::-1]
+        off = int(opt("--offset", "0"))
+        rows = rows[off:off + int(opt("--limit", "100000"))]
+        if not rows:
+            sys.exit(1)  # real atuin: no matches prints nothing and exits 1
+        if "--cmd-only" in args:
+            sys.stdout.write("".join(h["command"] + "\0" for h in rows))
+        elif opt("--format") == "{exit}":
+            end = "\0" if "--print0" in args else "\n"
+            sys.stdout.write("".join(str(h["exit"]) + end for h in rows))
+        else:
+            for h in rows:
+                print(json.dumps({"id": h["id"], "timestamp": h["timestamp"], "duration_ns": 1500000000,
+                                  "exit": h["exit"], "command": h["command"], "cwd": "/Users/me",
+                                  "session": "s", "hostname": "fake-host:me", "author": h.get("author", "me"),
+                                  "intent": None, "deleted_at": None, "shell": "zsh",
+                                  "author_kind": "agent" if h.get("agent") else "human"}))
+    else:
+        q = args[-1]
+        entries = [
+            ("01a1", "2026-11-02T09:14:00Z", 0, "/Users/me/videos", f"ffmpeg -i in.mov -vcodec h264 out.mp4  # {q}"),
+            ("01a2", "2026-11-03T10:00:00Z", 0, "/Users/me", "export GITHUB_TOKEN=ghp_secretsecretsecretsecret"),
+        ]
+        for (i, ts, ex, cwd, cmd) in entries:
+            print(json.dumps({"id": i, "timestamp": ts, "duration_ns": 3000000000, "exit": ex, "command": cmd,
+                              "cwd": cwd, "author": "me", "author_kind": "human"}))
 elif args[:1] == ["stats"]:
-    print("[▮▮▮▮▮▮▮▮▮▮] 120 eza\n[▮▮▮▮▮     ]  60 rg\nTotal commands:   180")
+    hist_path = os.path.join(D, "history.json")
+    n = len(json.load(open(hist_path))) if os.path.exists(hist_path) else 180
+    print(f"[▮▮▮▮▮▮▮▮▮▮] 120 eza\n[▮▮▮▮▮     ]  60 rg\nTotal commands:   {n}\nUnique commands:  {n}")
 elif args[:1] == ["mcp"]:
-    sys.exit(0)
+    # Answers atuin_output from output.json ({history id: text}); exits on EOF.
+    outs_path = os.path.join(D, "output.json")
+    outs = json.load(open(outs_path)) if os.path.exists(outs_path) else {}
+    for line in sys.stdin:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if "id" not in m:
+            continue
+        if m.get("method") == "initialize":
+            r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "atuin", "version": "0"}}
+        elif m.get("method") == "tools/call" and m["params"]["name"] == "atuin_output":
+            hid = m["params"]["arguments"].get("history_id")
+            if hid in outs:
+                r = {"content": [{"type": "text", "text": "Selected output:\n" + outs[hid]}], "isError": False}
+            else:
+                r = {"content": [{"type": "text", "text": "no output captured"}], "isError": True}
+        else:
+            r = {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}) + "\n")
+        sys.stdout.flush()

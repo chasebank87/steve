@@ -571,6 +571,20 @@ fn footer_failures() {
         ),
         "✗ stopped by SIGINT · no output · 1m 15s · a background process is still running"
     );
+    // `diff a b; echo done`: exit 0, but a part failed.
+    assert_eq!(
+        exit_text(
+            &Exit {
+                code: Some(0),
+                secs: 0.2,
+                lines: 3,
+                warn: true,
+                ..Default::default()
+            },
+            &P
+        ),
+        "⚠ exit 0 · a part failed · 3 lines · 0.2s"
+    );
 }
 fn body_of(b: &[String]) -> Vec<String> {
     b[1..b.len() - 1]
