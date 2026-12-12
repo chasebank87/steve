@@ -2149,17 +2149,35 @@ impl App {
     /// scrollback (for a card taller than the live area).
     fn suggestion_card(&self, cmd: &str, expl: &str, verdict: &str, foot: &str, short: bool) -> Vec<String> {
         let w = card_width(Some(size().0));
-        let mut rows = if short {
+        // Air inside the frame, like the input box under it: two more columns on each
+        // side, a blank row above and below, and one between the command, what it
+        // does and the warning. A narrow terminal keeps the plain layout.
+        let roomy = w >= 40;
+        let (pad, inner) = if roomy { ("  ", w - 8) } else { ("", w - 4) };
+        let mut parts: Vec<Vec<String>> = vec![if short {
             vec![format!("{DIM}↑ the whole command is in the card above{R}")]
         } else {
-            command_rows(cmd, w - 4, &CARD)
-        };
+            command_rows(cmd, inner, &CARD)
+        }];
         let e = crate::text::message::sanitize(expl);
         if !short && !e.trim().is_empty() {
-            rows.extend(wrap(&format!("{DIM}{}{R}", e.trim()), w - 4, true));
+            parts.push(wrap(&format!("{DIM}{}{R}", e.trim()), inner, true));
         }
         if !verdict.is_empty() {
-            rows.extend(wrap(verdict, w - 4, true));
+            parts.push(wrap(verdict, inner, true));
+        }
+        let mut rows = Vec::new();
+        if roomy {
+            rows.push(String::new());
+        }
+        for (i, p) in parts.into_iter().enumerate() {
+            if i > 0 && roomy {
+                rows.push(String::new());
+            }
+            rows.extend(p.into_iter().map(|r| format!("{pad}{r}")));
+        }
+        if roomy {
+            rows.push(String::new());
         }
         let head = format!("{MAG}{BOLD}suggested command{R}");
         boxed(BoxSpec {
@@ -2225,7 +2243,7 @@ impl App {
                 (false, false) => "Tab: prompt · Enter: ask".into(),
             },
             sub: String::new(),
-            hint: "type to reply · Esc dismisses".into(),
+            hint: "Esc dismisses".into(),
             border: dim(),
         };
         let mut tall = false;
@@ -2236,11 +2254,15 @@ impl App {
                 tall = true;
                 self.scr.push(Section::Tool, card.clone());
             }
-            let live = if tall {
+            let mut live = if tall {
                 self.suggestion_card(&cmd, &expl, &verdict, "", true)
             } else {
                 card
             };
+            // A blank row between the card and the reply box, when there is room.
+            if self.scr.fits(live.len() + 1, Some(ib.height(iw)), 0) {
+                live.push(String::new());
+            }
             self.scr.draw(&live, Some((&ib, &ch)), &[]);
             let ev = tokio::select! {
                 ev = self.scr.keys.rx.recv() => ev,

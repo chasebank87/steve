@@ -10,6 +10,12 @@
 //!   down and builds a fresh viewport.
 //! - Never ratatui::restore() for an inline viewport; leave by clearing the live area
 //!   and putting the cursor where the shell prompt should go.
+//! - No Terminal::insert_before: steve prints lines for scrollback itself, with plain
+//!   newlines, and starts a new, wiped live area under them. insert_before moved the
+//!   live area with scroll regions (DECSTBM, SU/SD) and left blank cells to whatever
+//!   was on screen; in Ghostty the live area ended up over the request and earlier
+//!   boxes, which showed through a card's blank cells. Its other path writes every
+//!   cell and cuts wide characters in half.
 
 use crate::text::ansi;
 use crate::text::block::card_width;
@@ -19,7 +25,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,17 +292,27 @@ pub struct Screen {
     released: bool,
     /// Keys typed while a read-only command ran, for the reply box.
     pub typeahead: Vec<Event>,
+    /// The live area as last drawn, to paint it again at once under pushed lines.
+    frame: Option<ratatui::buffer::Buffer>,
 }
 
 /// A viewport at the cursor; `row`: the cursor is known to be at the start of that row
 /// (steve just moved it there), so the terminal is not asked.
+///
+/// The new viewport is wiped from its own top row down. ratatui writes only the cells
+/// that differ from what it drew last, and it takes the screen under a new viewport
+/// for blank. Where it is not (ratatui put the viewport above steve's own clear, near
+/// the bottom of the screen, or old rows were left behind), that text would show
+/// through every blank cell of a card.
 fn new_term(h: u16, row: Option<u16>) -> io::Result<Term> {
-    Terminal::with_options(
+    let mut t = Terminal::with_options(
         backend(row),
         TerminalOptions {
             viewport: Viewport::Inline(h),
         },
-    )
+    )?;
+    t.clear()?;
+    Ok(t)
 }
 
 pub fn size() -> (u16, u16) {
@@ -321,6 +337,7 @@ impl Screen {
                 prompt_col: None,
                 released: true,
                 typeahead: vec![],
+                frame: None,
             });
         }
         terminal::enable_raw_mode()?;
@@ -353,6 +370,7 @@ impl Screen {
             prompt_col,
             released: false,
             typeahead: vec![],
+            frame: None,
         })
     }
 
@@ -453,16 +471,18 @@ impl Screen {
         }
         all.append(&mut lines);
         self.pushed = true;
-        // Nothing may be wider than the terminal: ratatui would cut it.
+        // Nothing may be as wide as the terminal: a line that fills the last column
+        // leaves the cursor waiting to wrap, and the newline after it may then be
+        // taken as a second one.
         if self.tty {
             let cols = size().0.max(10) as usize;
             all = all
                 .into_iter()
                 .flat_map(|l| {
-                    if crate::text::block::width(&l) <= cols {
+                    if crate::text::block::width(&l) < cols {
                         return vec![l];
                     }
-                    crate::text::block::wrap(&l, cols.saturating_sub(4).max(8), true)
+                    crate::text::block::wrap(&l, cols.saturating_sub(5).max(5), true)
                         .into_iter()
                         .enumerate()
                         .map(|(i, x)| if i == 0 { x } else { format!("    {x}") })
@@ -480,22 +500,57 @@ impl Screen {
             return;
         }
         debug(|| format!("push {:?} (last section {:?}, k {k:?})", all, self.last));
-        let Some(t) = self.term.as_mut() else { return };
-        let w = size().0;
-        // Long pushes go in screen-sized pieces.
-        for chunk in all.chunks(200) {
-            let text: Vec<Line> = ansi::lines(chunk);
-            let h = text.len() as u16;
-            let _ = t.insert_before(h, |buf| {
-                Paragraph::new(text).render(
-                    Rect {
-                        width: w.min(buf.area.width),
-                        ..buf.area
-                    },
-                    buf,
-                );
-            });
+        if self.term.is_none() {
+            return;
         }
+        // The live area goes, the lines are printed where it was (the terminal scrolls
+        // them into its scrollback as usual), and a new live area starts under them,
+        // painted as it was. No scroll regions and no cells left to the terminal:
+        // whatever was on those rows before is wiped.
+        let top = self.top();
+        let rows = size().1.max(1);
+        self.term = None;
+        let mut out = io::stdout();
+        let mut s = format!("\x1b[{};1H\x1b[J", top + 1);
+        for l in &all {
+            s.push_str(&safe_line(l));
+            s.push_str("\x1b[0m\x1b[K\r\n");
+        }
+        let _ = out.write_all(s.as_bytes());
+        let _ = out.flush();
+        let row = (top as usize + all.len()).min(rows as usize - 1) as u16;
+        self.term = new_term(self.height, Some(row)).ok();
+        debug(|| {
+            format!(
+                "pushed {} at {top} -> {:?}",
+                all.len(),
+                self.term.as_mut().map(|t| t.get_frame().area())
+            )
+        });
+        self.repaint();
+    }
+
+    /// Paint the last frame again in a new viewport of the same size.
+    fn repaint(&mut self) {
+        let (Some(t), Some(old)) = (self.term.as_mut(), self.frame.as_ref()) else {
+            return;
+        };
+        let _ = t.draw(|f| {
+            let a = f.area();
+            let buf = f.buffer_mut();
+            for y in 0..a.height.min(old.area.height) {
+                for x in 0..a.width.min(old.area.width) {
+                    if let (Some(c), Some(o)) = (
+                        buf.cell_mut((a.x + x, a.y + y)),
+                        old.cell((old.area.x + x, old.area.y + y)),
+                    ) {
+                        *c = o.clone();
+                    }
+                }
+            }
+        });
+        let top = self.top();
+        let _ = t_set(self.term.as_mut(), top);
     }
 
     /// The rows the live area starts with: the pending request, and one blank row
@@ -549,7 +604,7 @@ impl Screen {
             let _ = self.rebuild(want);
         }
         let Some(t) = self.term.as_mut() else { return };
-        let _ = t.draw(|f| {
+        let done = t.draw(|f| {
             let area = f.area();
             let mut y = area.y;
             let end = area.y + area.height;
@@ -623,6 +678,7 @@ impl Screen {
                 y += 1;
             }
         });
+        self.frame = done.ok().map(|c| c.buffer.clone());
         // Park the hidden cursor at the viewport's top-left: the box draws its own, and
         // after a resize this is how steve finds its viewport again.
         let top = self.top();
@@ -644,6 +700,8 @@ impl Screen {
         self.keys.pause();
         let top = self.top();
         self.term = None;
+        // The live area is gone: nothing to paint again after the command.
+        self.frame = None;
         let _ = execute!(
             io::stdout(),
             cursor::MoveTo(0, top),
@@ -766,6 +824,30 @@ fn t_set(t: Option<&mut Term>, top: u16) -> io::Result<()> {
         t.set_cursor_position((0, top))?;
     }
     Ok(())
+}
+
+/// A line for scrollback as the terminal gets it: SGR codes and text only, tabs as
+/// spaces to the next 8-column stop.
+fn safe_line(l: &str) -> String {
+    use crate::text::block::{Tok, tokens};
+    let mut out = String::new();
+    let mut col = 0;
+    for t in tokens(l) {
+        match t {
+            Tok::Sgr(s) => out.push_str(&s),
+            Tok::G(g, w) => {
+                out.push_str(&g);
+                col += w;
+            }
+            Tok::Tab => {
+                let n = 8 - col % 8;
+                out.push_str(&" ".repeat(n));
+                col += n;
+            }
+            Tok::Nl | Tok::Cr => {}
+        }
+    }
+    out
 }
 
 pub fn strip_sgr(s: &str) -> String {

@@ -47,7 +47,12 @@ CASES = {
     "box_fill18_probe_winch": (18, True, "cat", "approval", True),
     "box_fill18": (18, False, "cat", "approval", False),
     "stream_fill18_probe": (18, True, "read", "approval", False),
+    "card_fill0": (0, False, "cat", "card", False),
+    "card_fill30_probe": (30, True, "cat", "card", False),
 }
+CARD_CMD = "brew uninstall --cask thebrowsercompany-dia"
+CARD_WHY = ("Removes the Dia browser app installed by Homebrew; the earlier `brew uninstall dia` "
+            "failed because Dia is a cask, not a formula.")
 
 
 class Kitty:
@@ -162,6 +167,21 @@ def check(ls, nxt, boxed):
     if nxt == "approval":
         top = [i for i, l in enumerate(ls) if "╭─ $ touch OVERLAPMARK" in l]
         assert top == [f + 2], f"approval box on rows {top}, footer on {f}"
+    elif nxt == "card":
+        # The suggestion card under the box, whole: every row between its top and
+        # bottom is a clean card row (nothing of the box or note under it shows).
+        top = [i for i, l in enumerate(ls) if "╭─ suggested command" in l]
+        assert top == [f + 2], f"card on rows {top}, footer on {f}"
+        end = next(i for i in range(top[0], len(ls)) if ls[i].lstrip().startswith("╰"))
+        body = ls[top[0] + 1:end]
+        for l in body:
+            assert l.startswith("  │") and l.rstrip().endswith("│"), f"card row {l!r}"
+        text = " ".join(l.strip(" │") for l in body)
+        assert CARD_CMD in text and "deletes files" in text, text
+        for junk in ("$ ", "◆", "╰─▶", "exit 0"):
+            assert junk not in text, f"{junk!r} shows through the card: {text!r}"
+        assert ls[end + 1].strip() == "" and "Tab puts it on your prompt" in ls[end + 2], \
+            f"reply box not under the card: {ls[end + 1]!r} / {ls[end + 2]!r}"
     else:
         spin = [i for i, l in enumerate(ls) if "thinking" in l]
         assert spin and spin[0] > f + 1, f"spinner on rows {spin}, footer on {f}"
@@ -204,8 +224,13 @@ def case(name, fill, probe, first, nxt, winch):
     a2 = {"command": "touch OVERLAPMARK; echo hi",
           "why": "Checking upgrade options and whether firefox is in your config"}
     turn = [{"tty": PROBE}] if probe else []
+    if nxt == "card":
+        # A tool of the agent's own: a · line goes to scrollback while it thinks.
+        turn += [{"own": "Bash", "args": {"command": "brew info --cask dia 2>/dev/null"}}, {"sleep": 0.4}]
     turn += [{"tool": "run", "args": a1}, {"sleep": 1.0}]
-    if nxt == "approval":
+    if nxt == "card":
+        turn += [{"tool": "suggest_command", "args": {"command": CARD_CMD, "explanation": CARD_WHY}}]
+    elif nxt == "approval":
         turn += [{"tool": "run", "args": a2}, {"text": "ok."}]
     else:
         turn += [{"sleep": 4.0}, {"text": LONG}]
@@ -229,7 +254,8 @@ def case(name, fill, probe, first, nxt, winch):
             time.sleep(0.3)
             for pid in kt.steve_pids():
                 os.kill(pid, 28)
-        kt.wait(r"touch OVERLAPMARK[^\n]*\n(.*\n)*.*run it\?" if nxt == "approval" else r"thinking")
+        kt.wait({"approval": r"touch OVERLAPMARK[^\n]*\n(.*\n)*.*run it\?",
+                 "card": r"Esc dismisses"}.get(nxt, r"thinking"))
         time.sleep(0.8)
         ls = kt.lines()
         with open(os.path.join(d, "screen.txt"), "w") as f:
@@ -238,8 +264,13 @@ def case(name, fill, probe, first, nxt, winch):
             check(ls, nxt, first != "read")
         except AssertionError as e:
             raise AssertionError(f"{e}\n{show(ls)}") from None
-        if nxt == "approval":
-            kt.send("n")
+        if nxt == "card":
+            # The request is still on screen (or scrolled off whole), never drawn over.
+            req = [i for i, l in enumerate(ls) if "update my packages" in l]
+            assert not req or ls[req[0]].startswith("› update my packages"), show(ls)
+            kt.send("\x1b")
+            kt.wait(r"dismissed", 10)
+        elif nxt == "approval":
             time.sleep(0.4)
             kt.send("\r")
             kt.wait(r"ok\.", 15)

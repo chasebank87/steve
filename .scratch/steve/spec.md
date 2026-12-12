@@ -14,7 +14,7 @@ in live boxes and talks in short messages. It is a Rust port of the TypeScript
 ```
 zsh widget (steve.plugin.zsh)
   └─ steve --zle --result F --context F --state DIR      (the TUI, one process)
-       ├─ ui/          ratatui Viewport::Inline + insert_before into scrollback
+       ├─ ui/          ratatui Viewport::Inline; lines printed into scrollback above it
        ├─ tools        run · suggest_command · ask_user · remember · forget ·
        │               history_search · history_stats · history_output
        │               (executed in the TUI)
