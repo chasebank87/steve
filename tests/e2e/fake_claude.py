@@ -5,6 +5,7 @@ exact timing (a tool call right after text, a run call while the user types).
         {"text": "..."}                       a streamed text block
         {"tool": "run", "args": {...}}        a call to one of steve's tools (waits)
         {"sleep": 1.0}                        a pause (interrupts still answered)
+        {"tty": "\u001b[6n"}                  written to /dev/tty, answer never read
     FAKE_CLAUDE_LOG=<file>              tool results and events, one JSON per line
 
 `--resume missing` behaves like a transcript claude no longer has. `auth status` answers
@@ -137,6 +138,13 @@ def main():
                     tool(a["tool"], a.get("args", {}))
                 elif "sleep" in a:
                     wait(a["sleep"])
+                elif "tty" in a:
+                    # Like a CLI (or a tool or hook it runs) that probes its
+                    # controlling terminal and never reads the answer.
+                    fd = os.open("/dev/tty", os.O_WRONLY | os.O_NOCTTY)
+                    os.write(fd, a["tty"].encode())
+                    os.close(fd)
+                    log(event="tty", sent=a["tty"])
             out({"type": "result", "subtype": "success", "session_id": session})
         except Interrupted:
             out({"type": "result", "subtype": "error_during_execution", "terminal_reason": "aborted_streaming", "session_id": session})

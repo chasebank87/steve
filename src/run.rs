@@ -902,7 +902,7 @@ fn finish(
         View::Box { out, fixed, .. } => {
             out.end();
             fixed.clear();
-            scr.reacquire(keep_keys);
+            scr.reacquire_at(keep_keys, Some(fixed.top));
             let lines = final_box(out, cmd, w, &BOX, e, saw_all, full);
             // The live box already opened this section (direct_section).
             scr.push_more(lay.place(lines));

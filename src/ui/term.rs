@@ -29,7 +29,113 @@ use tokio::sync::mpsc;
 
 use super::input::InputBox;
 
-pub type Term = Terminal<CrosstermBackend<Stdout>>;
+pub type Term = Terminal<Known>;
+
+/// The crossterm backend, except that it answers "where is the cursor?" itself when
+/// steve has just put the cursor there, and otherwise asks with cursor_row().
+///
+/// Why: crossterm keeps a cursor report that comes while nobody waits for one, and the
+/// next cursor::position() returns it instead of the answer to its own ESC[6n. One
+/// program that probes /dev/tty and never reads the answer (a tool of the agent, say)
+/// makes every later answer one query late, and a viewport made at the end of a
+/// command then lands on old rows: the live area is drawn over the finished box.
+pub struct Known {
+    inner: CrosstermBackend<Stdout>,
+    at: Option<ratatui::layout::Position>,
+}
+
+impl ratatui::backend::Backend for Known {
+    type Error = io::Error;
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)
+    }
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+    fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+        match self.at.take() {
+            Some(p) => Ok(p),
+            None => cursor_row().map(|y| ratatui::layout::Position::new(0, y)),
+        }
+    }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(&mut self, p: P) -> io::Result<()> {
+        self.inner.set_cursor_position(p)
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+    fn clear_region(&mut self, t: ratatui::backend::ClearType) -> io::Result<()> {
+        self.inner.clear_region(t)
+    }
+    fn size(&self) -> io::Result<ratatui::layout::Size> {
+        self.inner.size()
+    }
+    fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+        self.inner.window_size()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        ratatui::backend::Backend::flush(&mut self.inner)
+    }
+    fn scroll_region_up(&mut self, r: std::ops::Range<u16>, n: u16) -> io::Result<()> {
+        self.inner.scroll_region_up(r, n)
+    }
+    fn scroll_region_down(&mut self, r: std::ops::Range<u16>, n: u16) -> io::Result<()> {
+        self.inner.scroll_region_down(r, n)
+    }
+}
+
+static MARK: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The marker column for query number `n` on a terminal `cols` wide: never column 0
+/// (where a stray probe usually leaves the cursor) or the last column (where a
+/// terminal-size probe, ESC[999;999H ESC[6n, leaves it).
+fn marker(n: u16, cols: u16) -> u16 {
+    let cols = cols.max(3);
+    1 + n % (cols - 2).min(60)
+}
+
+/// Ask up to 8 times until a report is in the `mark` column: the first report in
+/// crossterm's queue may be one another program asked for, or the answer to an extra
+/// query of an earlier call.
+fn ours(mark: u16, mut ask: impl FnMut() -> io::Result<(u16, u16)>) -> io::Result<u16> {
+    for _ in 0..8 {
+        let (x, y) = ask()?;
+        if x == mark {
+            return Ok(y);
+        }
+        debug(|| format!("cursor report ({x}, {y}) is not ours (column {mark}): skipped"));
+    }
+    Err(io::Error::other("no cursor report for this query"))
+}
+
+/// The cursor's row, from the terminal, for when steve cannot know it (a command wrote
+/// to the terminal, or the terminal was resized). The cursor first goes to a marker
+/// column that changes with every call, and reports for other columns are skipped. The
+/// cursor ends in column 0.
+pub fn cursor_row() -> io::Result<u16> {
+    let mark = marker(MARK.fetch_add(1, Ordering::SeqCst), size().0);
+    let mut out = io::stdout();
+    execute!(out, cursor::MoveToColumn(mark))?;
+    let r = ours(mark, cursor::position);
+    execute!(out, cursor::MoveToColumn(0))?;
+    r
+}
+
+fn backend(row: Option<u16>) -> Known {
+    Known {
+        inner: CrosstermBackend::new(io::stdout()),
+        at: row.map(|y| ratatui::layout::Position::new(0, y)),
+    }
+}
 
 /// STEVE_DEBUG_LOG=<file>: a trace of viewport changes, for debugging layout.
 pub fn debug(msg: impl FnOnce() -> String) {
@@ -182,9 +288,11 @@ pub struct Screen {
     pub typeahead: Vec<Event>,
 }
 
-fn new_term(h: u16) -> io::Result<Term> {
+/// A viewport at the cursor; `row`: the cursor is known to be at the start of that row
+/// (steve just moved it there), so the terminal is not asked.
+fn new_term(h: u16, row: Option<u16>) -> io::Result<Term> {
     Terminal::with_options(
-        CrosstermBackend::new(io::stdout()),
+        backend(row),
         TerminalOptions {
             viewport: Viewport::Inline(h),
         },
@@ -219,18 +327,20 @@ impl Screen {
         let mut out = io::stdout();
         execute!(out, crossterm::event::EnableBracketedPaste, cursor::Hide)?;
         let mut prompt_col = None;
+        let mut row = None;
         if zle {
             // Started from the ? widget: the cursor is at the end of the prompt line.
             // Remember the column, then start on the next line, so the prompt row is
             // always the row above the viewport.
-            if let Ok((c, _)) = cursor::position() {
+            if let Ok((c, y)) = cursor::position() {
                 prompt_col = Some(c);
+                row = Some((y + 1).min(size().1.saturating_sub(1)));
             }
             out.write_all(b"\r\n")?;
             out.flush()?;
         }
         let height = 4;
-        let term = new_term(height)?;
+        let term = new_term(height, row)?;
         let keys = Keys::start(false);
         Ok(Screen {
             tty,
@@ -268,7 +378,7 @@ impl Screen {
             cursor::MoveTo(0, top),
             terminal::Clear(terminal::ClearType::FromCursorDown)
         )?;
-        self.term = Some(new_term(h)?);
+        self.term = Some(new_term(h, Some(top))?);
         debug(|| {
             format!(
                 "rebuild h={h} top={top} -> {:?}",
@@ -290,16 +400,14 @@ impl Screen {
         }
         let paused = self.keys.paused;
         self.keys.pause();
-        let y = cursor::position()
-            .map(|p| p.1)
-            .unwrap_or_else(|_| self.top());
+        let y = cursor_row().unwrap_or_else(|_| self.top());
         self.term = None;
         execute!(
             io::stdout(),
             cursor::MoveTo(0, y),
             terminal::Clear(terminal::ClearType::FromCursorDown)
         )?;
-        self.term = Some(new_term(self.height)?);
+        self.term = Some(new_term(self.height, Some(y))?);
         if !paused {
             self.keys.resume();
         }
@@ -570,6 +678,11 @@ impl Screen {
     /// typed meanwhile are thrown away, or with `keep` (a read-only command, which had
     /// no terminal input) kept in `typeahead` for the reply box.
     pub fn reacquire(&mut self, keep: bool) {
+        self.reacquire_at(keep, None)
+    }
+
+    /// reacquire() when the cursor is known to be at the start of `row`.
+    pub fn reacquire_at(&mut self, keep: bool, row: Option<u16>) {
         if !self.tty || !self.released {
             return;
         }
@@ -580,12 +693,11 @@ impl Screen {
             crossterm::event::EnableBracketedPaste
         );
         self.height = 1;
-        self.term = new_term(1).ok();
+        self.term = new_term(1, row).ok();
         debug(|| {
             format!(
-                "reacquire -> {:?} cursor={:?}",
-                self.term.as_mut().map(|t| t.get_frame().area()),
-                cursor::position()
+                "reacquire at {row:?} -> {:?}",
+                self.term.as_mut().map(|t| t.get_frame().area())
             )
         });
         self.released = false;
@@ -612,7 +724,7 @@ impl Screen {
         self.keys.pause();
         let mut out = io::stdout();
         let top = if self.released {
-            cursor::position().map(|p| p.1).unwrap_or(0)
+            cursor_row().unwrap_or(0)
         } else {
             self.top()
         };
@@ -707,7 +819,7 @@ impl Fixed {
             );
             let _ = out.flush();
             self.term = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
+                backend(None),
                 TerminalOptions {
                     viewport: Viewport::Fixed(Rect::new(0, self.top, cols, h)),
                 },
@@ -748,5 +860,53 @@ impl Fixed {
         if let Some(t) = self.term.take() {
             std::mem::forget(t);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_avoids_first_and_last_column() {
+        for cols in [0, 1, 3, 10, 80, 200] {
+            for n in 0..500 {
+                let m = marker(n, cols);
+                assert!(m >= 1, "cols {cols} n {n}");
+                assert!(m < cols.max(3) - 1, "cols {cols} n {n}: {m}");
+            }
+        }
+        // Calls in a row use different columns, so a leftover answer of one call is
+        // not taken by the next.
+        assert_ne!(marker(4, 80), marker(5, 80));
+    }
+
+    #[test]
+    fn stale_reports_are_skipped() {
+        // A stray report (another program's probe) and the answer to an extra query of
+        // an earlier call come first; the answer to this call is in column 7.
+        let mut q = vec![(0, 24), (3, 30), (7, 39)].into_iter();
+        assert_eq!(ours(7, || Ok(q.next().unwrap())).unwrap(), 39);
+        let mut q = vec![(7, 12)].into_iter();
+        assert_eq!(ours(7, || Ok(q.next().unwrap())).unwrap(), 12);
+    }
+
+    #[test]
+    fn gives_up_without_our_report() {
+        let mut n = 0;
+        let r = ours(7, || {
+            n += 1;
+            Ok((0, 5))
+        });
+        assert!(r.is_err());
+        assert_eq!(n, 8);
+        assert!(ours(7, || Err(io::Error::other("timeout"))).is_err());
+    }
+
+    #[test]
+    fn known_row_is_not_asked() {
+        let mut b = backend(Some(17));
+        let p = ratatui::backend::Backend::get_cursor_position(&mut b).unwrap();
+        assert_eq!((p.x, p.y), (0, 17));
     }
 }
