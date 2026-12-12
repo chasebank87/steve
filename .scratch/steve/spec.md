@@ -70,7 +70,7 @@ zsh widget (steve.plugin.zsh)
   self-inserts. emacs + viins only; isearch keeps `?` literal.
 - One box: Enter sends, ↑ on the empty first box resumes the last session of this
   shell, Esc / Ctrl-C / Ctrl-D on empty input leave. `/agent NAME`, `/model NAME`,
-  Ctrl-T cycles installed agents. The border shows agent · model.
+  `/setup`, Ctrl-T cycles installed agents. The border shows agent · model.
 - The backend is started while the user types (prewarm), so the first token comes
   sooner. The request line stays in the live area until something goes to
   scrollback, so a quick Tab leaves the screen exactly as before (placement inplace).
@@ -83,7 +83,78 @@ zsh widget (steve.plugin.zsh)
 - Agent's own shell/write tools are off or denied in every backend. Anything that
   cannot be enforced is marked experimental in the UI.
 
+## Setup and login checks
+
+`steve setup`, `/setup` and the first launch with no config file show the setup cards:
+which agent, then which model. The choice goes to `config.toml` (`agent` and
+`[agents.NAME].model`) through toml_edit, so comments and other keys stay. Esc writes
+nothing. On the first launch Esc also leaves a `setup-skipped` marker in the state
+folder so steve does not ask again, and Ctrl-C leaves steve and asks next time. A
+request typed before or during the check goes first, and setup waits for a later
+launch. Only keys that put text in the box count as typing: arrows, Tab or Enter on
+an empty box do not cancel the card. When setup waits, a dim line says so. `steve
+setup` without a terminal (or with `--check`) prints the detection table and exits 0;
+any argument other than `--check` or `--help` exits 2.
+
+The agent card starts on a logged-in agent: the current one, else claude, else the
+first logged-in one. With none logged in it starts on the current one, else claude,
+else the first installed one. When `STEVE_AGENT` or `STEVE_MODEL` is set, the card,
+the saved line and the table say that it overrides config.toml.
+
+Saving takes an flock on the config folder, so two shells saving at once keep both
+models. It keeps the file's mode and CRLF line endings.
+
+Login checks run in parallel, each with a 3 s limit. Each check closes stdin, runs in
+its own process group (killed when it ends, times out or is dropped, so Esc, Ctrl-C
+and exit during the check also kill it), and sets
+`NO_OPEN_BROWSER=1` and `BROWSER=/usr/bin/false`. steve keeps only the verdict. It
+never prints or stores the output, which can hold an account email. No check sends a
+model request. Observed on macOS, 2026-12-11:
+
+| agent | command | logged in | logged out |
+|---|---|---|---|
+| claude 2.1.332 | `claude auth status --json` | exit 0, JSON `"loggedIn": true` | exit 1, `"loggedIn": false` |
+| codex 0.176.0 | `codex login status` | exit 0, `Logged in using ChatGPT` | exit 1, `Not logged in` |
+| cursor-agent 2026.12.10 | `cursor-agent status --format json` | exit 0, `"isAuthenticated": true` | exit 0, `"isAuthenticated": false` (text mode: `Not logged in`) |
+| agy 1.5.28 | `agy login --status` | exit 0, `Signed in as … (Google OAuth).` | exit 1, stderr `Error: not signed in; run 'antigravity login' to sign in` |
+| pi 1.9.0 | `pi auth check --json --no-refresh --model MODEL` | exit 0, `{"status":"ready",…}` | exit 1, `{"status":"not_ready","reason":"credentials_not_configured"}`; exit 2 `invalid` |
+| opencode 2.5.1 | `opencode auth list --standalone` | exit 0, one line per integration | exit 0, `No authenticated integrations` (shown as "free tier only") |
+| muse 1.4.28 | `muse usage --json` | exit 0, an allowance JSON | exit 1, stderr ``muse usage: not logged in: run `muse login` first`` |
+
+Notes:
+
+- `opencode auth list` without `--standalone` starts opencode's background service
+  when none runs, and with no service it took 20 s. `--standalone` uses a private
+  server that ends with the command (0.5 to 1.5 s).
+- pi has no general status command. `pi auth check` needs `--provider` or `--model`,
+  so steve checks the provider of the model it would use. `--credentials` would print
+  the key, and steve never passes it.
+- muse has no status command. `muse usage` is the cheapest call that needs a login
+  ("no model turn" in its help).
+- `codex login status` creates its state databases in CODEX_HOME on first run.
+- Model lists come from `codex debug models` (visibility `list`, by priority),
+  `cursor-agent models`, `agy models` and `opencode models --standalone`, each limited
+  to 3 s. Without `--standalone`, `opencode models` starts a background service that
+  outlives steve.
+  Claude uses a fixed list (haiku 5.5, sonnet 5.5, opus 5.5). pi and muse offer
+  steve's default and "type a model id".
+- `STEVE_STRICT_PATH=1` stops `which` from also looking in `~/.local/bin`,
+  `/opt/homebrew/bin` and `/usr/local/bin`, so tests see only their fake CLIs.
+
 ## Out of scope for v0.1
 
 - Atuin output capture markers.
 - codex app-server (token deltas); codex shows whole messages.
+
+## Comments
+
+- 2026-12-11 (v0.1.4): first-run setup. steve checks which agent CLIs are installed
+  and logged in, then asks for the agent and model and writes them to config.toml.
+  It runs on the first launch without a config file, as `steve setup` (a table
+  without a terminal) and as `/setup`. See "Setup and login checks".
+- 2026-12-11 (v0.1.4, review fixes): `opencode models` gets `--standalone`. A
+  cancelled check kills its process group. Stray keys no longer cancel the first-launch
+  card. The default row prefers a logged-in agent. Env overrides are shown. Saving
+  keeps the mode and CRLF and locks the folder. The free-tier and unknown wording no
+  longer says "log in … first". `steve setup` rejects unknown arguments. Regress r27
+  covers the cancel, stray-key, env-note and bad-argument cases.

@@ -43,6 +43,8 @@ def fake(name, turns, kv=None):
         "FAKE_CLAUDE_SCRIPT": sp,
         "FAKE_CLAUDE_LOG": log,
         "STEVE_AGENT": "claude",
+        # Only the fake CLIs: no looking in /opt/homebrew/bin or ~/.local/bin.
+        "STEVE_STRICT_PATH": "1",
     }
     env["STEVE_ATUIN"], env["FAKE_ATUIN_DIR"] = S.fake_atuin(name, kv)
     return env, log, work
@@ -463,6 +465,8 @@ def r16_name_card():
     # A state folder of its own: steve waits for memory only until it has seen a name.
     env["STEVE_STATE_DIR"] = os.path.join(TMP, "state-name")
     shutil.rmtree(env["STEVE_STATE_DIR"], ignore_errors=True)
+    # No config file either: the setup card follows the name card.
+    env["XDG_CONFIG_HOME"] = fresh_dir("xdg-name")
     t = shell(env)
     t.send("?", delay=0)
     dt = t.wait_for(r"Hi, I'm steve", 15)
@@ -473,7 +477,14 @@ def r16_name_card():
     assert "steve · claude" not in "\n".join(t.lines())
     t.send("Chase", delay=0.01)
     t.key("enter", after=0.2)
-    t.wait_for(r"steve · ", 5)
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    assert not any(e.get("event") == "init" for e in events(log)), "no agent during setup"
+    t.key("enter", after=0.2)
+    t.wait_for(r"Which model should claude use", 8)
+    t.pump(0.4)
+    t.key("enter", after=0.2)
+    t.wait_for(r"Hi Chase\.", 5)
     t.pump(0.3)
     t.dump("after Enter: the request box greets by name")
     assert "Hi Chase." in "\n".join(t.lines())
@@ -489,13 +500,17 @@ def r16_name_card():
     env, log, work = fake("noname", [[{"text": "ok."}]], kv={})
     env["STEVE_STATE_DIR"] = os.path.join(TMP, "state-noname")
     shutil.rmtree(env["STEVE_STATE_DIR"], ignore_errors=True)
+    env["XDG_CONFIG_HOME"] = fresh_dir("xdg-noname")
     t = shell(env)
     t.send("?", delay=0)
     t.wait_for(r"Hi, I'm steve", 5)
     t.pump(0.3)
     t.key("esc", after=0.3)
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.key("esc", after=0.3)
     t.wait_for(r"steve · ", 5)
-    t.dump("after Esc: the request box")
+    t.dump("after Esc (name) and Esc (setup): the request box")
     kv = json.load(open(os.path.join(env["FAKE_ATUIN_DIR"], "kv.json")))
     assert kv.get("steve.name.skipped") == "1" and "steve.name" not in kv, kv
     t.key("esc", after=0.4)
@@ -714,6 +729,9 @@ def r20_name_card_edges():
         env, log, work = fake("name-" + tag, [[{"text": "ok."}]], kv={})
         env["STEVE_STATE_DIR"] = os.path.join(TMP, "state-" + tag)
         shutil.rmtree(env["STEVE_STATE_DIR"], ignore_errors=True)
+        # No config: a request typed ahead (or into the name card) still goes first;
+        # setup waits for a launch without one.
+        env["XDG_CONFIG_HOME"] = fresh_dir("xdg-" + tag)
         return env, log
 
     def kv(env):
@@ -732,6 +750,7 @@ def r20_name_card_edges():
     assert "how do I flush dns" in first, first
     k = kv(env)
     assert "steve.name" not in k and "steve.name.skipped" not in k, k
+    assert "Which agent should steve use" not in t.text(), "no setup card before a typed request"
     t.key("esc", after=0.4)
     t.close()
     # A question typed into the card is the request; asked again next time.
@@ -802,12 +821,361 @@ def r21_hung_atuin():
     t.close()
 
 
+def fresh_dir(name):
+    d = os.path.join(TMP, name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    return d
+
+
+def setup_env(name, kv=None, config=None, agy_hangs=False, agy_forks=False):
+    """A first launch with fake CLIs: claude logged in, codex logged out, agy (when
+    asked) hanging past the 3 s check; cursor, pi, opencode and muse not installed.
+    HOME, the config folder and the state folder are fresh and steve's own."""
+    env, log, work = fake("setup-" + name, [[{"text": "ok."}]], kv={"steve.name": "Sam"} if kv is None else kv)
+    env.pop("STEVE_AGENT")
+    env["STEVE_MODEL"] = ""  # shell() would set one
+    env["HOME"] = fresh_dir("home-" + name)
+    env["XDG_CONFIG_HOME"] = fresh_dir("xdg-" + name)
+    env["STEVE_STATE_DIR"] = fresh_dir("state-" + name)
+    if config is not None:
+        os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "steve"))
+        with open(os.path.join(env["XDG_CONFIG_HOME"], "steve", "config.toml"), "w") as f:
+            f.write(config)
+    bindir = env["PATH"].split(":")[0]
+    codex = os.path.join(bindir, "codex")
+    with open(codex, "w") as f:
+        f.write("""#!/bin/sh
+case "$1 $2" in
+  "login status") echo "Not logged in"; exit 1 ;;
+  "debug models") echo '{"models":[{"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","priority":8},{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1}]}'; exit 0 ;;
+esac
+exit 2
+""")
+    os.chmod(codex, 0o755)
+    agy = os.path.join(bindir, "agy")
+    if agy_forks:
+        # A hung check with helpers of its own (two sleeps in its process group).
+        pids = S.q(os.path.join(TMP, "agy-" + name + ".pids"))
+        with open(agy, "w") as f:
+            f.write(f"#!/bin/sh\nsleep 777 & echo $! >> {pids}\nsleep 778 & echo $! >> {pids}\nwait\n")
+        os.chmod(agy, 0o755)
+    elif agy_hangs:
+        with open(agy, "w") as f:
+            f.write(f"#!/bin/sh\necho $$ >> {S.q(os.path.join(TMP, 'agy-' + name + '.pids'))}\nexec sleep 30\n")
+        os.chmod(agy, 0o755)
+    elif os.path.exists(agy):
+        os.remove(agy)
+    return env, log
+
+
+def config_of(env):
+    p = os.path.join(env["XDG_CONFIG_HOME"], "steve", "config.toml")
+    return open(p).read() if os.path.exists(p) else None
+
+
+def r22_setup_first_launch():
+    """No config file: steve checks the agents, then the setup cards pick an agent and a
+    model; config.toml gets both, and the next launch goes straight to the box. A check
+    that hangs (agy) is cut off at 3 s and shows as unknown."""
+    if os.path.exists(os.path.join(TMP, "agy-first.pids")):
+        os.remove(os.path.join(TMP, "agy-first.pids"))
+    env, log = setup_env("first", agy_hangs=True)
+    dbg = os.path.join(TMP, "setup-first-debug.log")
+    env["STEVE_DEBUG_LOG"] = dbg
+    for cols in (80, 140):
+        shutil.rmtree(env["STEVE_STATE_DIR"], ignore_errors=True)
+        if os.path.exists(dbg):
+            os.remove(dbg)
+        t = shell(env, cols=cols, rows=30)
+        t.send("?", delay=0)
+        t.wait_for(r"checking agents", 20)
+        t.dump(f"checking agents ({cols} cols)")
+        t.wait_for(r"Which agent should steve use", 8)
+        took = [l for l in open(dbg, errors="replace") if l.startswith("setup: checked")][0]
+        print(took.strip())
+        ms = int(took.split("checked in ")[1].split("ms")[0])
+        assert 2900 <= ms <= 3600, "the hung check is cut off at 3 s"
+        t.pump(0.4)
+        t.dump(f"agent card ({cols} cols)")
+        L = "\n".join(t.lines())
+        assert "claude" in L and "logged in" in L
+        assert "not logged in" in L and "run: codex login" in L
+        assert "not installed" in L and "cursor" in L
+        assert "status unknown" in L, "agy did not answer in time"
+        assert "❯ ● claude" in L, "claude is the default row"
+        t.key("down", after=0.3)
+        t.dump(f"agent card on codex ({cols} cols)")
+        assert "log in with codex login first" in "\n".join(t.lines())
+        t.key("up", after=0.3)
+        t.key("enter", after=0.2)
+        t.wait_for(r"Which model should claude use", 5)
+        t.pump(0.4)
+        t.dump(f"model card ({cols} cols)")
+        L = "\n".join(t.lines())
+        assert "haiku 5.5" in L and "sonnet 5.5" in L and "opus 5.5" in L and "Type a model id" in L
+        if cols == 80:
+            t.key("esc", after=0.4)
+            t.wait_for(r"╭─ steve · ", 5)
+            assert config_of(env) is None, "Esc on the model card writes nothing"
+            t.key("esc", after=0.4)
+            t.close()
+            continue
+        t.key("down", after=0.2)
+        t.key("enter", after=0.2)
+        t.wait_for(r"╭─ steve · claude", 5)
+        t.pump(0.3)
+        t.dump("after setup: the box")
+        L = "\n".join(t.lines())
+        assert "saved: claude · sonnet 5.5" in L, "the confirmation line"
+        assert "sonnet 5.5" in L.split("steve · claude")[1][:40], "the box shows the new model"
+        c = config_of(env)
+        print(c)
+        assert 'agent = "claude"' in c and 'model = "claude-sonnet-5-5"' in c, c
+        S.ask(t, "hi")
+        S.turn_done(t, 10)
+        t.key("esc", after=0.4)
+        t.send("?", delay=0)
+        t.wait_for(r"╭─ steve · ", 5)
+        assert "Which agent" not in "\n".join(t.lines()[-12:]), "not asked again"
+        t.key("esc", after=0.4)
+        t.close()
+    pids = [int(x) for x in open(os.path.join(TMP, "agy-first.pids")).read().split()]
+    alive = [p for p in pids if subprocess.run(["kill", "-0", str(p)], capture_output=True).returncode == 0]
+    assert not alive, f"the hung check was not killed: {alive}"
+
+
+def r23_setup_slash_keeps_config():
+    """/setup in the box: pick a logged-out agent and type a model id; the file keeps
+    its comments and every other key, and the session switches agent."""
+    before = """# steve settings
+agent = "claude"          # the agent steve starts with
+
+[agents.claude]
+model = "claude-haiku-5-5"
+effort = "medium"   # mine
+
+[agents.codex]
+effort = "high"
+
+[later]
+keep = 1
+"""
+    env, log = setup_env("slash", config=before)
+    t = shell(env, cols=100, rows=34)
+    S.open_box(t)
+    assert "Which agent" not in "\n".join(t.lines()), "a config exists: no first-launch card"
+    S.ask(t, "/setup")
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.key("down", after=0.3)
+    t.key("enter", after=0.2)
+    t.wait_for(r"Which model should codex use", 5)
+    t.pump(0.4)
+    t.dump("model card for a logged-out codex")
+    L = "\n".join(t.lines())
+    assert "log in with codex login first" in L
+    assert "gpt-6-luna" in L and "gpt-6.2-sol" in L, "the CLI's own listing"
+    for _ in range(2):
+        t.key("down", after=0.15)
+    t.key("enter", after=0.3)
+    t.send("gpt-test-1", delay=0.01)
+    t.key("enter", after=0.2)
+    t.wait_for(r"╭─ steve · codex", 5)
+    t.pump(0.3)
+    t.dump("after /setup")
+    L = "\n".join(t.lines())
+    assert "saved: codex · gpt-test-1" in L and "log in with codex login first" in L
+    c = config_of(env)
+    print(c)
+    assert c.startswith("# steve settings\nagent = \"codex\"          # the agent steve starts with"), c
+    assert 'effort = "medium"   # mine' in c and 'model = "claude-haiku-5-5"' in c
+    assert '[agents.codex]\neffort = "high"\nmodel = "gpt-test-1"' in c, c
+    assert "[later]\nkeep = 1" in c
+    t.key("esc", after=0.4)
+    t.close()
+
+
+def r24_setup_esc_and_ctrl_c():
+    """Esc on the first-launch card writes nothing and is not asked again; Ctrl-C leaves
+    steve and asks next time; /setup Esc changes nothing."""
+    env, log = setup_env("esc")
+    t = shell(env)
+    t.send("?", delay=0)
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.key("ctrl-c", after=0.6)
+    L = "\n".join(t.lines())
+    assert "steve ·" not in L and "Which agent" not in L, "Ctrl-C left steve"
+    assert config_of(env) is None
+    assert not any(e.get("event") == "init" for e in events(log)), "no agent started"
+    t.send("?", delay=0)
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.key("esc", after=0.3)
+    t.wait_for(r"╭─ steve · claude", 5)
+    t.dump("after Esc on the setup card")
+    assert "setup skipped" in "\n".join(t.lines())
+    assert config_of(env) is None, "Esc writes nothing"
+    t.key("esc", after=0.4)
+    t.send("?", delay=0)
+    t.wait_for(r"╭─ steve · ", 5)
+    assert "Which agent" not in "\n".join(t.lines()[-12:]), "not asked again after Esc"
+    S.ask(t, "/setup")
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.key("enter", after=0.2)
+    t.wait_for(r"Which model", 5)
+    t.pump(0.4)
+    t.key("esc", after=0.3)
+    t.wait_for(r"nothing changed", 5)
+    assert config_of(env) is None
+    t.key("esc", after=0.4)
+    t.close()
+
+
+def r25_setup_command():
+    """`steve setup` without a terminal prints the table and exits 0; in a terminal it
+    shows the cards and leaves after saving."""
+    env, log = setup_env("cmd", config='agent = "codex"\n')
+    e = dict(os.environ)
+    e.update(env)
+    t0 = time.time()
+    r = subprocess.run([BIN, "setup"], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    print(f"steve setup (no tty) in {time.time() - t0:.2f} s, exit {r.returncode}")
+    print(r.stdout)
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert lines[0].split() == ["agent", "installed", "logged", "in", "check", "next", "step"], lines[0]
+    assert any(l.startswith("claude") and " yes " in l for l in lines)
+    assert any(l.startswith("codex") and "run: codex login" in l for l in lines)
+    assert any(l.startswith("cursor") and "install:" in l for l in lines)
+    assert config_of(env) == 'agent = "codex"\n', "the table writes nothing"
+    r2 = subprocess.run([BIN, "setup", "--check"], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    assert r2.returncode == 0 and r2.stdout.splitlines()[0] == lines[0]
+    t = shell(env, cols=90)
+    t.send(f"{S.q(BIN)} setup", delay=0.002)
+    t.key("enter", after=0)
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.dump("steve setup in a terminal")
+    assert "❯ ● claude" in "\n".join(t.lines()), "a logged-in agent beats the logged-out configured one"
+    t.key("enter", after=0.2)
+    t.wait_for(r"Which model should claude use", 5)
+    t.pump(0.4)
+    t.send("1")
+    t.wait_for(r"saved: claude · haiku 5\.5", 5)
+    t.wait_for(S.PROMPT, 5)
+    t.pump(0.3)
+    t.dump("after steve setup")
+    c = config_of(env)
+    assert c == 'agent = "claude"\n\n[agents.claude]\nmodel = "claude-haiku-5-5"\n', c
+    assert not any(e.get("event") == "init" for e in events(log)), "setup starts no agent"
+    t.close()
+
+
+def r26_setup_typed_during_check():
+    """Typing while the agents are checked: the text is the request, it goes first, and
+    the setup card waits for the next launch (no skip recorded, nothing written)."""
+    env, log = setup_env("typed", agy_hangs=True)
+    t = shell(env)
+    t.send("?", delay=0)
+    t.wait_for(r"checking agents", 20)
+    t.send("how do I flush dns", delay=0.005)
+    t.key("enter", after=0)
+    S.turn_done(t, 10)
+    t.dump("a request typed during the check")
+    first = [e for e in events(log) if e.get("event") == "user"][0]["text"]
+    assert "how do I flush dns" in first, first
+    assert "Which agent" not in t.text()
+    t.wait_for(r"setup waits for the next launch", 5)
+    assert config_of(env) is None
+    assert not os.path.exists(os.path.join(env["STEVE_STATE_DIR"], "setup-skipped"))
+    t.key("esc", after=0.4)
+    t.send("?", delay=0)
+    t.wait_for(r"Which agent should steve use", 10)
+    t.pump(0.4)
+    t.key("esc", after=0.4)
+    t.wait_for(r"╭─ steve · ", 5)
+    t.key("esc", after=0.4)
+    t.close()
+
+
+def alive_pids(path):
+    if not os.path.exists(path):
+        return [], []
+    pids = [int(x) for x in open(path).read().split()]
+    return pids, [p for p in pids if subprocess.run(["kill", "-0", str(p)], capture_output=True).returncode == 0]
+
+
+def r27_setup_cancel_and_stray_keys():
+    """Arrows or Enter on an empty box while the agents are checked do not cancel the
+    first-launch card; Esc or Ctrl-C during the check kill a hung CLI's whole process
+    group; STEVE_AGENT is called out; `steve setup --bogus` is refused."""
+    env, log = setup_env("cancel", agy_forks=True)
+    pidf = os.path.join(TMP, "agy-cancel.pids")
+    if os.path.exists(pidf):
+        os.remove(pidf)
+    t = shell(env)
+    t.send("?", delay=0)
+    t.wait_for(r"checking agents", 20)
+    t.key("down", after=0.1)
+    t.key("enter", after=0.1)
+    t.key("tab", after=0.1)
+    t.wait_for(r"Which agent should steve use", 8)
+    t.pump(0.4)
+    t.dump("stray keys during the check: the card still shows")
+    assert "❯ ● claude" in "\n".join(t.lines())
+    assert "setup waits" not in t.text()
+    t.key("esc", after=0.3)
+    t.wait_for(r"╭─ steve · claude", 5)
+    t.key("esc", after=0.4)
+    t.wait_for(S.PROMPT, 5)
+    pids, alive = alive_pids(pidf)
+    assert pids and not alive, f"timed-out helpers left: {alive}"
+    for how in ("esc", "ctrl-c"):
+        os.remove(pidf)
+        t.send(f"{S.q(BIN)} setup", delay=0.002)
+        t.key("enter", after=0)
+        t.wait_for(r"checking agents", 20)
+        t.pump(0.6)
+        t0 = time.time()
+        t.key(how, after=0.1)
+        # The shell runs this only once steve has exited (the old prompt line is still
+        # on screen, so waiting for a prompt is not enough).
+        t.send(f"echo {how}-$((40+2))", delay=0.002)
+        t.key("enter", after=0)
+        t.wait_for(rf"(?m)^{how}-42", 2.5)
+        print(f"{how}: steve gone in {time.time() - t0:.2f} s")
+        t.pump(0.5)
+        pids, alive = alive_pids(pidf)
+        print(f"{how} during the check: helpers {pids}, alive {alive}")
+        if alive:
+            print(subprocess.run(["ps", "-o", "pid,pgid,ppid,lstart,command", "-p", ",".join(map(str, pids))], capture_output=True, text=True).stdout)
+            t.dump("after " + how)
+        assert pids and not alive, f"{how}: the hung check's helpers outlived steve: {alive}"
+        assert "Which agent" not in "\n".join(t.lines()[-6:])
+    t.close()
+    e = dict(os.environ)
+    e.update(env)
+    e["STEVE_AGENT"] = "codex"
+    r = subprocess.run([BIN, "setup", "--check"], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    print(r.stdout)
+    assert r.returncode == 0 and "note: STEVE_AGENT=codex in your environment overrides config.toml" in r.stdout
+    r = subprocess.run([BIN, "setup", "--bogus"], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    assert r.returncode == 2 and "unknown argument" in r.stderr, (r.returncode, r.stderr)
+    for p in alive_pids(pidf)[1]:
+        os.kill(p, 9)
+
+
 SCENARIOS = {f.__name__: f for f in [r1_typeahead, r2_tall_approval, r3_ctrl_c_only_command, r4_text_then_tool,
                                       r5_bad_resume, r6_suggest_rm_mid_task, r7_multi_select_empty, r8_narrow,
                                       r9_pipe, r10_blank_rows, r11_cursor_orphans, r12_pi_long_call,
                                       r13_cursor_long_call, r14_note_line, r15_stall_footer, r16_name_card,
                                       r17_memory, r18_atuin_history, r19_slow_or_missing_atuin,
-                                      r20_name_card_edges, r21_hung_atuin]}
+                                      r20_name_card_edges, r21_hung_atuin, r22_setup_first_launch,
+                                      r23_setup_slash_keeps_config, r24_setup_esc_and_ctrl_c, r25_setup_command,
+                                      r26_setup_typed_during_check, r27_setup_cancel_and_stray_keys]}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(SCENARIOS)

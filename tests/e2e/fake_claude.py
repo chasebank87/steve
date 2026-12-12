@@ -7,7 +7,8 @@ exact timing (a tool call right after text, a run call while the user types).
         {"sleep": 1.0}                        a pause (interrupts still answered)
     FAKE_CLAUDE_LOG=<file>              tool results and events, one JSON per line
 
-`--resume missing` behaves like a transcript claude no longer has.
+`--resume missing` behaves like a transcript claude no longer has. `auth status` answers
+logged in (FAKE_CLAUDE_LOGGED_OUT=1: logged out).
 """
 import json
 import os
@@ -15,6 +16,11 @@ import select
 import sys
 
 args = sys.argv[1:]
+if args[:2] == ["auth", "status"]:
+    # steve setup's login check; FAKE_CLAUDE_LOGGED_OUT=1 answers like a logged-out CLI.
+    out_ = os.environ.get("FAKE_CLAUDE_LOGGED_OUT") != "1"
+    sys.stdout.write(json.dumps({"loggedIn": out_, "authMethod": "claude.ai" if out_ else "none"}, indent=2) + "\n")
+    sys.exit(0 if out_ else 1)
 resume = args[args.index("--resume") + 1] if "--resume" in args else None
 script = json.load(open(os.environ["FAKE_CLAUDE_SCRIPT"])) if os.environ.get("FAKE_CLAUDE_SCRIPT") else []
 log_path = os.environ.get("FAKE_CLAUDE_LOG")

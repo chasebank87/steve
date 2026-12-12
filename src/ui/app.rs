@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+#[path = "setup_card.rs"]
+mod setup_card;
+use setup_card::{Origin as SetupFrom, SetupOut};
+
 pub struct Args {
     pub zle: bool,
     pub result: Option<PathBuf>,
@@ -32,6 +36,8 @@ pub struct Args {
     pub state: Option<PathBuf>,
     pub request: Option<String>,
     pub agent: Option<String>,
+    /// `steve setup`: run the setup cards, then leave.
+    pub setup: bool,
 }
 
 const R: &str = "\x1b[0m";
@@ -118,6 +124,9 @@ pub struct App {
     /// Atuin did not answer a long wait (now or within the last day): later waits for
     /// memory are short, so a hung Atuin never slows every launch.
     mem_slow: bool,
+    /// First-launch setup waited for a typed request: say so after the first turn
+    /// (a line pushed earlier would move the request out of the live area).
+    setup_waits: bool,
     /// The running agent has the memory (in its system prompt or a message); if not,
     /// the next message carries it.
     mem_in_prompt: bool,
@@ -314,6 +323,7 @@ impl App {
             habits,
             hello: None,
             mem_slow: false,
+            setup_waits: false,
             mem_in_prompt: false,
         })
     }
@@ -478,6 +488,34 @@ impl App {
         }
     }
 
+    /// Keys typed before a card could show go into the request box (Enter makes them
+    /// the request). True when there is a request now.
+    fn typed_ahead(&mut self) -> bool {
+        while let Ok(ev) = self.scr.keys.rx.try_recv() {
+            self.type_ahead(ev);
+        }
+        self.args.request.is_some() || !self.input.text().trim().is_empty()
+    }
+
+    /// One key typed ahead of a card, into the request box. True when there is a
+    /// request now (text in the box, or one sent with Enter); arrows, Tab or Enter on an
+    /// empty box are not typing.
+    fn type_ahead(&mut self, ev: Event) -> bool {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if let Act::Submit(t) = self.input.key(k)
+                    && !t.trim().is_empty()
+                {
+                    self.input.clear();
+                    self.args.request = Some(t.trim().to_string());
+                }
+            }
+            Event::Paste(p) => self.input.paste(&p),
+            _ => {}
+        }
+        self.args.request.is_some() || !self.input.text().trim().is_empty()
+    }
+
     /// /memory: what steve remembers.
     async fn show_memory(&mut self) {
         self.load_memory(Duration::from_secs(3)).await;
@@ -579,6 +617,13 @@ impl App {
         }
     }
 
+    fn note_setup_waits(&mut self) {
+        if std::mem::take(&mut self.setup_waits) {
+            self.notes
+                .push(note("setup waits for the next launch · /setup opens it"));
+        }
+    }
+
     fn flush_notes(&mut self) {
         if !self.notes.is_empty() {
             let n = std::mem::take(&mut self.notes);
@@ -604,6 +649,12 @@ impl App {
     // ---------- main loop ----------
 
     pub async fn run(&mut self) -> i32 {
+        if self.args.setup {
+            if self.scr.tty {
+                self.setup_flow(SetupFrom::Command).await;
+            }
+            return self.finish().await;
+        }
         // Memory goes into the system prompt when it loads in time (a few ms with
         // Atuin on a local disk); otherwise the first message carries it, so a slow
         // Atuin never delays the agent. Until this Mac has seen a name (or a skip),
@@ -640,6 +691,23 @@ impl App {
         {
             let _ = std::fs::write(&known, "");
         }
+        // No config file yet: pick the agent and model (once; Esc skips for good). A
+        // request typed ahead goes first; setup waits for a launch without one.
+        if self.scr.tty
+            && self.args.request.is_none()
+            && !crate::config::config_path().exists()
+            && !state::base_dir().join("setup-skipped").exists()
+        {
+            if self.typed_ahead() {
+                self.setup_waits = true;
+            } else {
+                match self.setup_flow(SetupFrom::First).await {
+                    SetupOut::Quit => return self.finish().await,
+                    SetupOut::Deferred => self.setup_waits = true,
+                    _ => {}
+                }
+            }
+        }
         self.start_backend(None);
         if !self.scr.tty {
             return self.run_plain().await;
@@ -651,6 +719,7 @@ impl App {
                 return self.finish().await;
             }
             first = false;
+            self.note_setup_waits();
         }
         loop {
             self.flush_notes();
@@ -679,13 +748,15 @@ impl App {
                         break;
                     }
                     first = false;
+                    self.note_setup_waits();
                 }
             }
         }
         self.finish().await
     }
 
-    /// /agent NAME, /model NAME, /memory, /forget N. True when the text was one of these.
+    /// /agent NAME, /model NAME, /setup, /memory, /forget N. True when the text was one
+    /// of these.
     async fn slash(&mut self, text: &str) -> bool {
         let t = text.trim();
         let (cmd, arg) = t
@@ -707,6 +778,12 @@ impl App {
             "/model" if !arg.is_empty() => {
                 let k = self.kind;
                 self.switch(k, Some(arg.to_string()));
+                true
+            }
+            "/setup" if arg.is_empty() => {
+                if let SetupOut::Saved(k, m) = self.setup_flow(SetupFrom::Slash).await {
+                    self.switch(k, Some(m));
+                }
                 true
             }
             "/memory" if arg.is_empty() => {

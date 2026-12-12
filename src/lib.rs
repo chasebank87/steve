@@ -9,6 +9,7 @@ pub mod prompt;
 pub mod readonly;
 pub mod relay;
 pub mod run;
+pub mod setup;
 pub mod stall;
 pub mod state;
 pub mod text;

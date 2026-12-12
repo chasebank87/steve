@@ -36,6 +36,26 @@ source "$(brew --prefix)/share/steve/steve.plugin.zsh"
 
 You also need at least one agent CLI that is logged in (see Agents).
 
+### First run
+
+The first time you press `?`, steve asks what to call you. If there is no
+`~/.config/steve/config.toml` yet, it then checks which agent CLIs are installed and
+logged in (about a second) and shows them on a card:
+
+```text
+  ╭─ set up steve ────────────────────────────────────────────────────────────╮
+  │ Which agent should steve use?                                             │
+  │                                                                           │
+  │ ❯ ● claude    logged in      haiku 5.5 · fastest for quick commands       │
+  │   ○ codex     not logged in  run: codex login                             │
+  │   – cursor    not installed  curl https://cursor.com/install -fsS | bash  │
+  ╰─ ↑↓ move · Enter choose · Esc skip ───────────────────────────────────────╯
+```
+
+Pick an agent, then a model on the next card. steve writes both to `config.toml` and
+starts with them. Esc skips setup and writes nothing, and steve does not ask again.
+Run `steve setup` or type `/setup` in the box to change the agent and model later.
+
 ### From source
 
 You need Rust (cargo 1.85 or newer).
@@ -61,8 +81,10 @@ PATH.
 | first box | ↑ | continues this shell's last conversation |
 | box | Esc, Ctrl-C or Ctrl-D (empty) | back to the prompt |
 | box | Ctrl-T, `/agent NAME` | switches agent; `/model NAME` switches model |
+| box | `/setup` | the setup cards: checks which agents are installed and logged in, then saves the agent and model you pick |
 | box | `/memory`, `/forget N` | lists what steve remembers; removes fact N |
 | name card (first launch) | Enter, Esc, Ctrl-C | saves your name; skips, and steve does not ask again; leaves, and steve asks next time |
+| setup card (first launch, `steve setup`, `/setup`) | ↑ ↓, Enter, Esc, Ctrl-C | move, choose; closes and writes nothing (on the first launch steve does not ask again); leaves |
 | remember or forget card | y or Enter, n or Esc | saves (or forgets) the fact the agent proposed; drops it |
 | suggestion | Tab | puts the command on your prompt to edit or run |
 | suggestion | Enter | runs it now, in a box; the agent sees the output. A command that deletes files, or one suggested in the middle of a task, gets the approval box first |
@@ -147,9 +169,33 @@ goes through steve's classifier and approval box:
 
 Each CLI uses its own login; steve never reads API keys.
 
+`steve setup` checks every agent at once and lets you pick one and its model. Without
+a terminal, or with `--check`, it prints a table instead and exits 0:
+
+```text
+% steve setup --check
+agent     installed  logged in       check   next step
+claude    yes        yes             0.15s
+codex     yes        no              0.02s   run: codex login
+cursor    no         -               -       install: curl https://cursor.com/install -fsS | bash
+opencode  yes        no (free tier)  0.46s   free tier works; optional: opencode auth login
+config: ~/.config/steve/config.toml
+```
+
+Each check is the CLI's own status command (`claude auth status`, `codex login
+status`, `cursor-agent status`, `agy login --status`, `pi auth check`, `opencode auth
+list`, `muse usage`). A check never logs you in, never opens a browser and never sends
+a model request. steve keeps only the verdict, and a check that takes more than 3
+seconds shows as "status unknown". The card starts on a logged-in agent when there is
+one. `STEVE_AGENT` and `STEVE_MODEL` still override what setup saves, and the card,
+the saved line and the table say so when either is set. `steve setup` accepts only
+`--check` and `--help`.
+
 ## Settings
 
-`~/.config/steve/config.toml`:
+`~/.config/steve/config.toml` (`$XDG_CONFIG_HOME/steve/config.toml` when that is
+set). `steve setup` writes `agent` and the model and keeps everything else in the
+file, comments included:
 
 ```toml
 agent = "claude"          # the agent steve starts with
@@ -254,7 +300,9 @@ STEVE_E2E_BIN=target/release/steve STEVE_E2E_TMP=/some/scratch/dir \
 
 `tests/e2e/regress.py` plays scripted turns with a fake claude (`fake_claude.py`) and a
 fake atuin (`fake_atuin.py`), so the checks never touch your real Atuin history or KV
-store:
+store. Both scripts point steve at a config folder of their own, so your
+`config.toml` stays as it is. The setup checks (r22 to r27) add fake `codex` and `agy`
+CLIs and set `STEVE_STRICT_PATH=1`, so steve finds only the fake CLIs on PATH:
 
 ```sh
 STEVE_E2E_BIN=target/release/steve STEVE_E2E_TMP=/some/scratch/dir \

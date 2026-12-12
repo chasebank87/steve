@@ -62,6 +62,13 @@ cd {q(TMP)}
         "STEVE_MODEL": os.environ.get("STEVE_MODEL", "haiku"),
         "TERM": "xterm-256color",
     }
+    if "XDG_CONFIG_HOME" not in (extra_env or {}):
+        # Never the user's config; one exists, so the first-launch setup card stays away.
+        xdg = os.path.join(TMP, "xdg-default")
+        os.makedirs(os.path.join(xdg, "steve"), exist_ok=True)
+        with open(os.path.join(xdg, "steve", "config.toml"), "w") as f:
+            f.write('agent = "claude"\n\n[agents.claude]\nmodel = "claude-haiku-5-5"\neffort = "low"\n')
+        env["XDG_CONFIG_HOME"] = xdg
     if "STEVE_ATUIN" not in (extra_env or {}):
         # Never the user's real Atuin: commands steve runs would land in their history.
         env["STEVE_ATUIN"] = fake_atuin()[0]

@@ -181,11 +181,14 @@ pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
     // A widget may run with a trimmed PATH; these are where the CLIs live on this Mac.
-    if let Some(h) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(h).join(".local/bin"));
+    // STEVE_STRICT_PATH=1 turns this off (tests with fake CLIs on PATH).
+    if std::env::var_os("STEVE_STRICT_PATH").is_none_or(|v| v.is_empty() || v == "0") {
+        if let Some(h) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(h).join(".local/bin"));
+        }
+        dirs.push("/opt/homebrew/bin".into());
+        dirs.push("/usr/local/bin".into());
     }
-    dirs.push("/opt/homebrew/bin".into());
-    dirs.push("/usr/local/bin".into());
     dirs.into_iter().map(|d| d.join(name)).find(|p| {
         use std::os::unix::fs::PermissionsExt;
         p.metadata()
