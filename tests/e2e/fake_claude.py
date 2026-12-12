@@ -6,6 +6,7 @@ exact timing (a tool call right after text, a run call while the user types).
         {"tool": "run", "args": {...}}        a call to one of steve's tools (waits)
         {"sleep": 1.0}                        a pause (interrupts still answered)
         {"tty": "\u001b[6n"}                  written to /dev/tty, answer never read
+        {"own": "Bash", "args": {...}}        a tool of claude's own (steve shows a · line)
     FAKE_CLAUDE_LOG=<file>              tool results and events, one JSON per line
 
 `--resume missing` behaves like a transcript claude no longer has. `auth status` answers
@@ -136,6 +137,9 @@ def main():
                     text(a["text"])
                 elif "tool" in a:
                     tool(a["tool"], a.get("args", {}))
+                elif "own" in a:
+                    n = f"own-{turn}-{actions.index(a)}"
+                    out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": n, "name": a["own"], "input": a.get("args", {})}]}})
                 elif "sleep" in a:
                     wait(a["sleep"])
                 elif "tty" in a:
